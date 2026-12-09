@@ -97,22 +97,27 @@ public final class PublishHandler extends SimpleChannelInboundHandler<MqttPublis
             return;
         }
 
-        if (qos == 2) {
-            if (qos2Handler.isIncomingDuplicate(packetId)) {
-                sendPubRec(ctx, packetId);
-                return;
-            }
-            qos2Handler.registerIncoming(packetId);
+        if (qos == 2 && qos2Handler.isIncomingDuplicate(ctx.channel(), packetId)) {
             sendPubRec(ctx, packetId);
+            return;
         }
 
         byte[] payloadBytes = new byte[msg.payload().readableBytes()];
         msg.payload().getBytes(msg.payload().readerIndex(), payloadBytes);
 
         WalMessage walMessage = new WalMessage(topic, Unpooled.wrappedBuffer(payloadBytes));
-        walAppendTimer.record(() -> wal.append(walMessage.toBytes()));
+        try {
+            walAppendTimer.record(() -> wal.append(walMessage.toBytes()));
+        } finally {
+            walMessage.payload().release();
+        }
         publishCounter.increment();
         bytesReceivedCounter.increment(payloadBytes.length);
+
+        if (qos == 2) {
+            qos2Handler.registerIncoming(ctx.channel(), packetId);
+            sendPubRec(ctx, packetId);
+        }
 
         if (retain) {
             if (msg.payload().readableBytes() == 0) {
@@ -128,9 +133,6 @@ public final class PublishHandler extends SimpleChannelInboundHandler<MqttPublis
         for (Delivery target : targets) {
             int targetQos = target.qos();
             int outId = targetQos > 0 ? nextPacketId() : -1;
-            if (targetQos == 2) {
-                qos2Handler.trackOutbound(outId);
-            }
             sendToSubscriber(target, topic, msg.payload(), retain, outId);
         }
 
@@ -154,16 +156,21 @@ public final class PublishHandler extends SimpleChannelInboundHandler<MqttPublis
 
     private void sendToSubscriber(Delivery target, String topic, ByteBuf payload, boolean retain, int packetId) {
         int targetQos = target.qos();
-        MqttMessageBuilders.PublishBuilder builder = MqttMessageBuilders.publish()
-                .topicName(topic)
-                .qos(MqttQoS.valueOf(targetQos))
-                .retained(retain)
-                .payload(payload.retainedDuplicate());
-
-        if (targetQos > 0 && packetId != -1) {
-            builder.messageId(packetId);
+        ByteBuf copy = payload.retainedDuplicate();
+        MqttPublishMessage pub;
+        try {
+            MqttMessageBuilders.PublishBuilder builder = MqttMessageBuilders.publish()
+                    .topicName(topic)
+                    .qos(MqttQoS.valueOf(targetQos))
+                    .retained(retain)
+                    .payload(copy);
+            if (targetQos > 0 && packetId != -1) {
+                builder.messageId(packetId);
+            }
+            pub = builder.build();
+        } finally {
+            copy.release();
         }
-        MqttPublishMessage pub = builder.build();
 
         if (targetQos > 0) {
             Session session = target.channel().attr(AuthenticationHandler.SESSION_KEY).get();
@@ -173,6 +180,9 @@ public final class PublishHandler extends SimpleChannelInboundHandler<MqttPublis
                         pub.release();
                         droppedBackpressureCounter.increment();
                         return;
+                    }
+                    if (targetQos == 2) {
+                        qos2Handler.trackOutbound(target.channel(), packetId);
                     }
                     boolean isQueueEmpty = session.pendingMessages().isEmpty();
                     session.pendingMessages().add(pub);
@@ -187,6 +197,9 @@ public final class PublishHandler extends SimpleChannelInboundHandler<MqttPublis
                 }
                 session.inFlightCount().incrementAndGet();
             }
+        }
+        if (targetQos == 2) {
+            qos2Handler.trackOutbound(target.channel(), packetId);
         }
         deliveryTimer.record(() -> {
             var _ = target.channel().writeAndFlush(pub);

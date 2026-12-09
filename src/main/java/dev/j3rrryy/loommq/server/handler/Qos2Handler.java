@@ -1,11 +1,9 @@
 package dev.j3rrryy.loommq.server.handler;
 
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-
 import dev.j3rrryy.loommq.auth.AuthenticationHandler;
 import dev.j3rrryy.loommq.broker.session.Session;
 import dev.j3rrryy.loommq.server.NetworkUtils;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.codec.mqtt.MqttFixedHeader;
@@ -21,9 +19,16 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public final class Qos2Handler extends ChannelInboundHandlerAdapter {
 
-    private final Set<Integer> incoming = ConcurrentHashMap.newKeySet();
-    private final Set<Integer> awaitingPubRec = ConcurrentHashMap.newKeySet();
-    private final Set<Integer> awaitingPubComp = ConcurrentHashMap.newKeySet();
+    private final Qos2StateStore store;
+
+    public Qos2Handler(Qos2StateStore store) {
+        this.store = store;
+    }
+
+    private static String clientId(Channel channel) {
+        Session session = channel.attr(AuthenticationHandler.SESSION_KEY).get();
+        return session != null ? session.clientId() : channel.id().asLongText();
+    }
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
@@ -33,8 +38,12 @@ public final class Qos2Handler extends ChannelInboundHandlerAdapter {
         }
 
         switch (mqttMsg.fixedHeader().messageType()) {
-            case PUBACK, PUBCOMP -> {
-                handleAck(ctx);
+            case PUBACK -> {
+                onAck(ctx);
+                ReferenceCountUtil.release(msg);
+            }
+            case PUBCOMP -> {
+                onPubComp(ctx, mqttMsg);
                 ReferenceCountUtil.release(msg);
             }
             case PUBREC -> {
@@ -49,12 +58,45 @@ public final class Qos2Handler extends ChannelInboundHandlerAdapter {
         }
     }
 
-    private void handleAck(ChannelHandlerContext ctx) {
+    private void onAck(ChannelHandlerContext ctx) {
         Session session = ctx.channel().attr(AuthenticationHandler.SESSION_KEY).get();
         if (session != null) {
-            session.inFlightCount().decrementAndGet();
+            if (session.inFlightCount().get() > 0) {
+                session.inFlightCount().decrementAndGet();
+            }
             processPendingQueue(ctx, session);
         }
+    }
+
+    private void onPubComp(ChannelHandlerContext ctx, MqttMessage msg) {
+        int packetId = ((MqttMessageIdVariableHeader) msg.variableHeader()).messageId();
+        if (store.completeOutbound(clientId(ctx.channel()), packetId)) {
+            onAck(ctx);
+        }
+    }
+
+    private void onPubRec(ChannelHandlerContext ctx, MqttMessage msg) {
+        int packetId = ((MqttMessageIdVariableHeader) msg.variableHeader()).messageId();
+        store.acknowledgeOutbound(clientId(ctx.channel()), packetId);
+
+        MqttMessage pubRel = MqttMessageFactory.newMessage(
+                new MqttFixedHeader(MqttMessageType.PUBREL, false, MqttQoS.AT_LEAST_ONCE, false, 2),
+                MqttMessageIdVariableHeader.from(packetId),
+                null
+        );
+        var _ = ctx.writeAndFlush(pubRel);
+    }
+
+    private void onPubRel(ChannelHandlerContext ctx, MqttMessage msg) {
+        int packetId = ((MqttMessageIdVariableHeader) msg.variableHeader()).messageId();
+        store.completeIncoming(clientId(ctx.channel()), packetId);
+
+        MqttMessage pubComp = MqttMessageFactory.newMessage(
+                new MqttFixedHeader(MqttMessageType.PUBCOMP, false, MqttQoS.AT_MOST_ONCE, false, 2),
+                MqttMessageIdVariableHeader.from(packetId),
+                null
+        );
+        var _ = ctx.writeAndFlush(pubComp);
     }
 
     private void processPendingQueue(ChannelHandlerContext ctx, Session session) {
@@ -69,41 +111,21 @@ public final class Qos2Handler extends ChannelInboundHandlerAdapter {
         }
     }
 
-    private void onPubRel(ChannelHandlerContext ctx, MqttMessage msg) {
-        int packetId = ((MqttMessageIdVariableHeader) msg.variableHeader()).messageId();
-        incoming.remove(packetId);
-
-        MqttMessage pubComp = MqttMessageFactory.newMessage(
-                new MqttFixedHeader(MqttMessageType.PUBCOMP, false, MqttQoS.AT_MOST_ONCE, false, 2),
-                MqttMessageIdVariableHeader.from(packetId),
-                null
-        );
-        var _ = ctx.writeAndFlush(pubComp);
+    public boolean isIncomingDuplicate(Channel channel, int packetId) {
+        return store.isIncomingPending(clientId(channel), packetId);
     }
 
-    private void onPubRec(ChannelHandlerContext ctx, MqttMessage msg) {
-        int packetId = ((MqttMessageIdVariableHeader) msg.variableHeader()).messageId();
-        awaitingPubRec.remove(packetId);
-        awaitingPubComp.add(packetId);
-
-        MqttMessage pubRel = MqttMessageFactory.newMessage(
-                new MqttFixedHeader(MqttMessageType.PUBREL, false, MqttQoS.AT_LEAST_ONCE, false, 2),
-                MqttMessageIdVariableHeader.from(packetId),
-                null
-        );
-        var _ = ctx.writeAndFlush(pubRel);
+    public void registerIncoming(Channel channel, int packetId) {
+        store.registerIncoming(clientId(channel), packetId);
     }
 
-    public boolean isIncomingDuplicate(int packetId) {
-        return incoming.contains(packetId);
+    public void trackOutbound(Channel channel, int packetId) {
+        store.trackOutbound(clientId(channel), packetId);
     }
 
-    public void registerIncoming(int packetId) {
-        incoming.add(packetId);
-    }
-
-    public void trackOutbound(int packetId) {
-        awaitingPubRec.add(packetId);
+    public boolean isOutboundPending(Channel channel, int packetId) {
+        return store.isOutboundPending(clientId(channel), packetId);
     }
 
 }
+

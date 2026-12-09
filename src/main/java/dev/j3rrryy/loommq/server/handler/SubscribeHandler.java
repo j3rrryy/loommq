@@ -14,6 +14,7 @@ import dev.j3rrryy.loommq.broker.topic.TopicMatcher;
 import dev.j3rrryy.loommq.broker.wal.WalMessage;
 import dev.j3rrryy.loommq.server.NetworkUtils;
 import dev.j3rrryy.loommq.wal.Wal;
+import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.codec.mqtt.MqttFixedHeader;
@@ -120,22 +121,27 @@ public final class SubscribeHandler extends SimpleChannelInboundHandler<MqttSubs
                 byte[] data = wal.read(currentOffset);
                 if (data != null) {
                     WalMessage wm = WalMessage.fromBytes(data);
-                    if (TopicMatcher.matches(filter, wm.topic())) {
+                    if (wm != null && TopicMatcher.matches(filter, wm.topic())) {
                         while (!ctx.channel().isWritable()) {
                             try {
                                 Thread.sleep(1);
                             } catch (InterruptedException e) {
                                 Thread.currentThread().interrupt();
+                                wm.payload().release();
                                 return;
                             }
                         }
 
-                        MqttMessage pub = MqttMessageBuilders.publish()
-                                .topicName(wm.topic())
-                                .qos(MqttQoS.AT_MOST_ONCE)
-                                .payload(wm.payload())
-                                .build();
-                        var _ = ctx.writeAndFlush(pub);
+                        try {
+                            MqttMessage pub = MqttMessageBuilders.publish()
+                                    .topicName(wm.topic())
+                                    .qos(MqttQoS.AT_MOST_ONCE)
+                                    .payload(wm.payload())
+                                    .build();
+                            var _ = ctx.writeAndFlush(pub);
+                        } finally {
+                            wm.payload().release();
+                        }
                     }
                 }
                 currentOffset++;
@@ -148,17 +154,22 @@ public final class SubscribeHandler extends SimpleChannelInboundHandler<MqttSubs
         List<RetainedDelivery> retained = registry.findRetained(filter);
         for (RetainedDelivery delivery : retained) {
             int qos = delivery.message().qos();
-            MqttMessageBuilders.PublishBuilder builder = MqttMessageBuilders.publish()
-                    .topicName(delivery.topic())
-                    .retained(true)
-                    .qos(MqttQoS.valueOf(qos))
-                    .payload(delivery.message().payload().retainedDuplicate());
-
-            if (qos > 0) {
-                builder.messageId(nextPacketId());
+            ByteBuf copy = delivery.message().payload().retainedDuplicate();
+            MqttMessage pub;
+            try {
+                MqttMessageBuilders.PublishBuilder builder = MqttMessageBuilders.publish()
+                        .topicName(delivery.topic())
+                        .retained(true)
+                        .qos(MqttQoS.valueOf(qos))
+                        .payload(copy);
+                if (qos > 0) {
+                    builder.messageId(nextPacketId());
+                }
+                pub = builder.build();
+            } finally {
+                copy.release();
             }
-
-            var _ = ctx.write(builder.build());
+            var _ = ctx.write(pub);
             delivery.message().release();
         }
         if (!retained.isEmpty()) {

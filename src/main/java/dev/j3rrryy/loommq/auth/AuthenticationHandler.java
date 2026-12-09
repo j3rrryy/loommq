@@ -8,6 +8,7 @@ import dev.j3rrryy.loommq.broker.session.SessionRegistry;
 import dev.j3rrryy.loommq.broker.session.WillMessage;
 import dev.j3rrryy.loommq.broker.topic.TopicFilterValidator;
 import dev.j3rrryy.loommq.server.NetworkUtils;
+import dev.j3rrryy.loommq.server.handler.Qos2StateStore;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.netty.buffer.Unpooled;
@@ -34,16 +35,18 @@ public final class AuthenticationHandler extends SimpleChannelInboundHandler<Mqt
     private final SessionRegistry sessionRegistry;
     private final SubscriptionRegistry subscriptionRegistry;
     private final MeterRegistry meterRegistry;
+    private final Qos2StateStore qos2StateStore;
     private final Counter rateLimitedCounter;
 
     public AuthenticationHandler(UserStore userStore, ConnectionRateLimiter rateLimiter,
                                  SessionRegistry sessionRegistry, SubscriptionRegistry subscriptionRegistry,
-                                 MeterRegistry meterRegistry) {
+                                 MeterRegistry meterRegistry, Qos2StateStore qos2StateStore) {
         this.userStore = userStore;
         this.rateLimiter = rateLimiter;
         this.sessionRegistry = sessionRegistry;
         this.subscriptionRegistry = subscriptionRegistry;
         this.meterRegistry = meterRegistry;
+        this.qos2StateStore = qos2StateStore;
         this.rateLimitedCounter = Counter.builder("loommq.auth.rate_limited").register(meterRegistry);
     }
 
@@ -123,6 +126,7 @@ public final class AuthenticationHandler extends SimpleChannelInboundHandler<Mqt
         } else {
             if (cleanStart) {
                 sessionRegistry.remove(clientId);
+                qos2StateStore.clear(clientId);
             }
             session = new Session(clientId, sessionExpiry, receiveMaximum, meterRegistry);
             sessionRegistry.put(session);

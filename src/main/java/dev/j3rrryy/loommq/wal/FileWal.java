@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.Gauge;
@@ -84,7 +85,7 @@ public final class FileWal implements Wal {
 
     @Override
     public byte[] read(long offset) {
-        if (offset >= nextOffset) {
+        if (offset < 0 || offset >= nextOffset) {
             return null;
         }
         try {
@@ -117,6 +118,30 @@ public final class FileWal implements Wal {
     @Override
     public long nextOffset() {
         return nextOffset;
+    }
+
+    @Override
+    public void replay(Consumer<byte[]> consumer) {
+        try {
+            long position = 0;
+            long fileSize = channel.size();
+            ByteBuffer header = ByteBuffer.allocate(HEADER_SIZE);
+            while (position + HEADER_SIZE <= fileSize) {
+                header.clear();
+                readFully(header, position);
+                header.flip();
+                int length = header.getInt();
+                if (length < 0 || length > MAX_RECORD_SIZE || position + HEADER_SIZE + length > fileSize) {
+                    return;
+                }
+                ByteBuffer payload = ByteBuffer.allocate(length);
+                readFully(payload, position + HEADER_SIZE);
+                consumer.accept(payload.array());
+                position += HEADER_SIZE + length;
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to replay WAL", e);
+        }
     }
 
     @Override

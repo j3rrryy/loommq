@@ -13,6 +13,7 @@ import dev.j3rrryy.loommq.config.Config;
 import dev.j3rrryy.loommq.config.ConfigLoader;
 import dev.j3rrryy.loommq.server.MetricsServer;
 import dev.j3rrryy.loommq.server.MqttServer;
+import dev.j3rrryy.loommq.server.handler.Qos2StateStore;
 import dev.j3rrryy.loommq.wal.FileWal;
 import dev.j3rrryy.loommq.wal.Wal;
 import io.micrometer.core.instrument.Gauge;
@@ -57,9 +58,10 @@ public final class Application implements AutoCloseable {
         SubscriptionRegistry registry = new SubscriptionRegistry(meterRegistry);
         SessionRegistry sessionRegistry = new SessionRegistry(meterRegistry);
         this.wal = new FileWal(config.walFile(), meterRegistry);
+        Qos2StateStore qos2StateStore = new Qos2StateStore(wal);
 
         this.server = new MqttServer(config, userStore, rateLimiter, registry, wal, sessionRegistry,
-                meterRegistry, activeConnections, isReady);
+                meterRegistry, activeConnections, isReady, qos2StateStore);
         this.metricsServer = new MetricsServer(meterRegistry, isReady);
     }
 

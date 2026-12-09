@@ -11,6 +11,7 @@ import dev.j3rrryy.loommq.broker.session.SessionRegistry;
 import dev.j3rrryy.loommq.server.handler.MqttConnectionHandler;
 import dev.j3rrryy.loommq.server.handler.PublishHandler;
 import dev.j3rrryy.loommq.server.handler.Qos2Handler;
+import dev.j3rrryy.loommq.server.handler.Qos2StateStore;
 import dev.j3rrryy.loommq.server.handler.SubscribeHandler;
 import dev.j3rrryy.loommq.server.handler.UnsubscribeHandler;
 import dev.j3rrryy.loommq.wal.Wal;
@@ -37,22 +38,23 @@ public final class MqttChannelInitializer extends ChannelInitializer<SocketChann
     private final Wal wal;
     private final MeterRegistry meterRegistry;
     private final AtomicInteger activeConnections;
+    private final Qos2StateStore qos2StateStore;
 
     @Override
     protected void initChannel(SocketChannel ch) {
-        Qos2Handler qos2Handler = new Qos2Handler();
+        Qos2Handler qos2Handler = new Qos2Handler(qos2StateStore);
         ChannelPipeline pipeline = ch.pipeline();
         pipeline.addLast("idleState", new IdleStateHandler(0, 0, IDLE_TIMEOUT_SECONDS, TimeUnit.SECONDS));
         pipeline.addLast("mqttDecoder", new MqttDecoder(MAX_BYTES_IN_MESSAGE, MAX_CLIENT_ID_LENGTH));
         pipeline.addLast("mqttEncoder", MqttEncoder.INSTANCE);
         pipeline.addLast("authentication", new AuthenticationHandler(userStore, rateLimiter, sessionRegistry,
-                registry, meterRegistry));
+                registry, meterRegistry, qos2StateStore));
         pipeline.addLast("qos2Handler", qos2Handler);
         pipeline.addLast("publishHandler", new PublishHandler(registry, qos2Handler, wal, meterRegistry));
         pipeline.addLast("subscribeHandler", new SubscribeHandler(registry, wal));
         pipeline.addLast("unsubscribeHandler", new UnsubscribeHandler(registry));
         pipeline.addLast("mqttHandler", new MqttConnectionHandler(registry, wal, sessionRegistry, meterRegistry,
-                activeConnections));
+                activeConnections, qos2Handler));
     }
 
 }

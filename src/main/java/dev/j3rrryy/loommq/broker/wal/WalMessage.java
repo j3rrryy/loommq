@@ -10,7 +10,13 @@ public record WalMessage(String topic, ByteBuf payload) {
 
     public static WalMessage fromBytes(byte[] bytes) {
         ByteBuffer buffer = ByteBuffer.wrap(bytes);
+        if (buffer.remaining() < Integer.BYTES) {
+            return null;
+        }
         int topicLen = buffer.getInt();
+        if (topicLen < 0 || topicLen > buffer.remaining()) {
+            return null;
+        }
         byte[] topicBytes = new byte[topicLen];
         buffer.get(topicBytes);
         String topic = new String(topicBytes, StandardCharsets.UTF_8);

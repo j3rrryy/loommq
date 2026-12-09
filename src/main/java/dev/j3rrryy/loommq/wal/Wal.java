@@ -1,5 +1,7 @@
 package dev.j3rrryy.loommq.wal;
 
+import java.util.function.Consumer;
+
 public interface Wal extends AutoCloseable {
 
     void append(byte[] payload);
@@ -7,6 +9,8 @@ public interface Wal extends AutoCloseable {
     byte[] read(long offset);
 
     long nextOffset();
+
+    void replay(Consumer<byte[]> consumer);
 
     @Override
     void close();
