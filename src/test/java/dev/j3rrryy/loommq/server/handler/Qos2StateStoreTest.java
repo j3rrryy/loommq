@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.List;
 
 import dev.j3rrryy.loommq.broker.wal.Qos2Record;
 import dev.j3rrryy.loommq.broker.wal.WalMessage;
@@ -18,6 +19,10 @@ class Qos2StateStoreTest {
 
     @TempDir
     private Path tempDir;
+
+    private static Qos2Record.OutboundMessage message(String topic, String payload, boolean retain) {
+        return new Qos2Record.OutboundMessage(topic, payload.getBytes(StandardCharsets.UTF_8), retain);
+    }
 
     @Test
     void tracksInboundLifecycle() {
@@ -34,7 +39,7 @@ class Qos2StateStoreTest {
     void tracksOutboundLifecycle() {
         Qos2StateStore store = new Qos2StateStore(new InMemoryWal());
 
-        store.trackOutbound("client", 2);
+        store.trackOutbound("client", 2, message("test/a", "payload", false));
         assertThat(store.isAwaitingPubRec("client", 2)).isTrue();
         assertThat(store.isAwaitingPubComp("client", 2)).isFalse();
 
@@ -45,6 +50,44 @@ class Qos2StateStoreTest {
 
         assertThat(store.completeOutbound("client", 2)).isTrue();
         assertThat(store.isOutboundPending("client", 2)).isFalse();
+    }
+
+    @Test
+    void keepsPayloadUntilPubRec() {
+        Qos2StateStore store = new Qos2StateStore(new InMemoryWal());
+
+        store.trackOutbound("client", 2, message("test/a", "payload", true));
+
+        List<Qos2StateStore.PendingOutbound> pending = store.pendingOutbound("client");
+        assertThat(pending).hasSize(1);
+        assertThat(pending.getFirst().packetId()).isEqualTo(2);
+        assertThat(pending.getFirst().topic()).isEqualTo("test/a");
+        assertThat(pending.getFirst().payload()).isEqualTo("payload".getBytes(StandardCharsets.UTF_8));
+        assertThat(pending.getFirst().retain()).isTrue();
+
+        store.acknowledgeOutbound("client", 2);
+
+        pending = store.pendingOutbound("client");
+        assertThat(pending).hasSize(1);
+        assertThat(pending.getFirst().phase()).isEqualTo(Qos2Record.Phase.OUTBOUND_AWAITING_PUBCOMP);
+        assertThat(pending.getFirst().payload()).isNull();
+    }
+
+    @Test
+    void returnsEmptyPendingListForUnknownClient() {
+        Qos2StateStore store = new Qos2StateStore(new InMemoryWal());
+
+        assertThat(store.pendingOutbound("client")).isEmpty();
+    }
+
+    @Test
+    void sortsPendingOutboundByPacketId() {
+        Qos2StateStore store = new Qos2StateStore(new InMemoryWal());
+        store.trackOutbound("client", 9, message("test/a", "second", false));
+        store.trackOutbound("client", 3, message("test/b", "first", false));
+
+        assertThat(store.pendingOutbound("client")).extracting(Qos2StateStore.PendingOutbound::packetId)
+                .containsExactly(3, 9);
     }
 
     @Test
@@ -73,7 +116,7 @@ class Qos2StateStoreTest {
     void clearsAllStateForClient() {
         Qos2StateStore store = new Qos2StateStore(new InMemoryWal());
         store.registerIncoming("client", 1);
-        store.trackOutbound("client", 2);
+        store.trackOutbound("client", 2, message("test/a", "payload", false));
         store.acknowledgeOutbound("client", 2);
 
         store.clear("client");
@@ -100,9 +143,9 @@ class Qos2StateStoreTest {
         try (FileWal wal = new FileWal(path, registry)) {
             Qos2StateStore store = new Qos2StateStore(wal);
             store.registerIncoming("client", 1);
-            store.trackOutbound("client", 2);
+            store.trackOutbound("client", 2, message("test/a", "payload", false));
             store.acknowledgeOutbound("client", 2);
-            store.trackOutbound("client", 3);
+            store.trackOutbound("client", 3, message("test/b", "kept", true));
             store.completeOutbound("client", 3);
         }
 
@@ -117,11 +160,32 @@ class Qos2StateStoreTest {
     }
 
     @Test
+    void restoresPayloadForRetransmissionAfterRestart() {
+        Path path = tempDir.resolve("wal.log");
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+
+        try (FileWal wal = new FileWal(path, registry)) {
+            new Qos2StateStore(wal).trackOutbound("client", 4, message("test/a", "replay me", true));
+        }
+
+        try (FileWal wal = new FileWal(path, registry)) {
+            Qos2StateStore store = new Qos2StateStore(wal);
+            List<Qos2StateStore.PendingOutbound> pending = store.pendingOutbound("client");
+
+            assertThat(pending).hasSize(1);
+            assertThat(pending.getFirst().phase()).isEqualTo(Qos2Record.Phase.OUTBOUND_AWAITING_PUBREC);
+            assertThat(pending.getFirst().topic()).isEqualTo("test/a");
+            assertThat(pending.getFirst().payload()).isEqualTo("replay me".getBytes(StandardCharsets.UTF_8));
+            assertThat(pending.getFirst().retain()).isTrue();
+        }
+    }
+
+    @Test
     void restoresClearRecord() {
         InMemoryWal wal = new InMemoryWal();
         Qos2StateStore first = new Qos2StateStore(wal);
         first.registerIncoming("client", 1);
-        first.trackOutbound("client", 2);
+        first.trackOutbound("client", 2, message("test/a", "payload", false));
         first.clear("client");
 
         Qos2StateStore second = new Qos2StateStore(wal);

@@ -3,10 +3,15 @@ package dev.j3rrryy.loommq.broker.wal;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 
-public record Qos2Record(String clientId, int packetId, Phase phase) {
+public record Qos2Record(String clientId, int packetId, Phase phase, OutboundMessage message) {
 
     private static final int MAGIC = -1;
     private static final int MIN_RECORD_SIZE = 13;
+    private static final int OUTBOUND_HEADER_SIZE = 1 + Integer.BYTES;
+
+    public Qos2Record(String clientId, int packetId, Phase phase) {
+        this(clientId, packetId, phase, null);
+    }
 
     public static Qos2Record fromBytes(byte[] bytes) {
         ByteBuffer buffer = ByteBuffer.wrap(bytes);
@@ -27,18 +32,45 @@ public record Qos2Record(String clientId, int packetId, Phase phase) {
         if (packetId < 0 || packetId > 65535) {
             return null;
         }
-        return new Qos2Record(new String(clientIdBytes, StandardCharsets.UTF_8), packetId, phase);
+        OutboundMessage message = readMessage(buffer);
+        return new Qos2Record(new String(clientIdBytes, StandardCharsets.UTF_8), packetId, phase, message);
+    }
+
+    private static OutboundMessage readMessage(ByteBuffer buffer) {
+        if (buffer.remaining() < OUTBOUND_HEADER_SIZE) {
+            return null;
+        }
+        boolean retain = (buffer.get() & 0x01) != 0;
+        int topicLength = buffer.getInt();
+        if (topicLength < 0 || topicLength > buffer.remaining()) {
+            return null;
+        }
+        byte[] topicBytes = new byte[topicLength];
+        buffer.get(topicBytes);
+        byte[] payload = new byte[buffer.remaining()];
+        buffer.get(payload);
+        return new OutboundMessage(new String(topicBytes, StandardCharsets.UTF_8), payload, retain);
     }
 
     public byte[] toBytes() {
         byte[] clientIdBytes = clientId.getBytes(StandardCharsets.UTF_8);
-        ByteBuffer buffer = ByteBuffer.allocate(Integer.BYTES + 1 + Integer.BYTES + clientIdBytes.length
-                + Integer.BYTES);
+        byte[] topicBytes = message == null ? null : message.topic().getBytes(StandardCharsets.UTF_8);
+        int size = Integer.BYTES + 1 + Integer.BYTES + clientIdBytes.length + Integer.BYTES;
+        if (message != null) {
+            size += OUTBOUND_HEADER_SIZE + topicBytes.length + message.payload().length;
+        }
+        ByteBuffer buffer = ByteBuffer.allocate(size);
         buffer.putInt(MAGIC);
         buffer.put((byte) phase.code());
         buffer.putInt(clientIdBytes.length);
         buffer.put(clientIdBytes);
         buffer.putInt(packetId);
+        if (message != null) {
+            buffer.put((byte) (message.retain() ? 1 : 0));
+            buffer.putInt(topicBytes.length);
+            buffer.put(topicBytes);
+            buffer.put(message.payload());
+        }
         return buffer.array();
     }
 
@@ -71,6 +103,10 @@ public record Qos2Record(String clientId, int packetId, Phase phase) {
         public int code() {
             return code;
         }
+    }
+
+    public record OutboundMessage(String topic, byte[] payload, boolean retain) {
+
     }
 
 }

@@ -83,6 +83,13 @@ class PublishHandlerTest {
                 null);
     }
 
+    private static MqttMessage pubRecMessage(int packetId) {
+        return MqttMessageFactory.newMessage(
+                new MqttFixedHeader(MqttMessageType.PUBREC, false, MqttQoS.AT_MOST_ONCE, false, 2),
+                MqttMessageIdVariableHeader.from(packetId),
+                null);
+    }
+
     private static MqttMessage pubAck(int packetId) {
         return MqttMessageBuilders.pubAck().packetId(packetId).build();
     }
@@ -190,8 +197,33 @@ class PublishHandlerTest {
         assertThat(delivered.fixedHeader().qosLevel()).isEqualTo(MqttQoS.EXACTLY_ONCE);
         assertThat(store.isAwaitingPubRec("subscriber", packetId)).isTrue();
         assertThat(subscriberSession.inFlightCount().get()).isEqualTo(1);
+        List<Qos2StateStore.PendingOutbound> pending = store.pendingOutbound("subscriber");
+        assertThat(pending).hasSize(1);
+        assertThat(pending.getFirst().topic()).isEqualTo("test/a");
+        assertThat(pending.getFirst().payload()).isEqualTo("hello".getBytes(StandardCharsets.UTF_8));
         ReferenceCountUtil.release(pubRec);
         ReferenceCountUtil.release(delivered);
+    }
+
+    @Test
+    void subscriberPubRelMovesOutboundToAwaitingPubCompAndDropsPayload() {
+        subscriptions.subscribe(subscriber, "test/#", 2, null);
+
+        publisher.writeInbound(publish("test/a", MqttQoS.EXACTLY_ONCE, 3, "hello"));
+
+        MqttMessage pubRec = publisher.readOutbound();
+        MqttPublishMessage delivered = subscriber.readOutbound();
+        int packetId = delivered.variableHeader().packetId();
+
+        subscriber.writeInbound(pubRecMessage(packetId));
+
+        MqttMessage pubRel = subscriber.readOutbound();
+        assertThat(pubRel.fixedHeader().messageType()).isEqualTo(MqttMessageType.PUBREL);
+        assertThat(store.isAwaitingPubComp("subscriber", packetId)).isTrue();
+        assertThat(store.pendingOutbound("subscriber").getFirst().payload()).isNull();
+        ReferenceCountUtil.release(pubRec);
+        ReferenceCountUtil.release(delivered);
+        ReferenceCountUtil.release(pubRel);
     }
 
     @Test

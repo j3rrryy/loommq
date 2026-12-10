@@ -11,7 +11,9 @@ import dev.j3rrryy.loommq.broker.routing.SubscriptionRegistry;
 import dev.j3rrryy.loommq.broker.session.Session;
 import dev.j3rrryy.loommq.broker.session.SessionRegistry;
 import dev.j3rrryy.loommq.broker.session.WillMessage;
+import dev.j3rrryy.loommq.broker.wal.Qos2Record;
 import dev.j3rrryy.loommq.config.Config;
+import dev.j3rrryy.loommq.server.handler.Qos2Handler;
 import dev.j3rrryy.loommq.server.handler.Qos2StateStore;
 import dev.j3rrryy.loommq.support.InMemoryWal;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -24,8 +26,10 @@ import io.netty.handler.codec.mqtt.MqttMessage;
 import io.netty.handler.codec.mqtt.MqttMessageBuilders;
 import io.netty.handler.codec.mqtt.MqttMessageType;
 import io.netty.handler.codec.mqtt.MqttProperties;
+import io.netty.handler.codec.mqtt.MqttPublishMessage;
 import io.netty.handler.codec.mqtt.MqttQoS;
 import io.netty.handler.codec.mqtt.MqttVersion;
+import io.netty.util.ReferenceCountUtil;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -42,6 +46,7 @@ class AuthenticationHandlerTest {
     private SessionRegistry sessions;
     private SubscriptionRegistry subscriptions;
     private Qos2StateStore qos2Store;
+    private Qos2Handler qos2Handler;
     private EmbeddedChannel channel;
 
     private static MqttConnectMessage connect(String clientId, String username, String password,
@@ -78,6 +83,7 @@ class AuthenticationHandlerTest {
         sessions = new SessionRegistry(registry);
         subscriptions = new SubscriptionRegistry(registry);
         qos2Store = new Qos2StateStore(new InMemoryWal());
+        qos2Handler = new Qos2Handler(qos2Store);
         channel = newChannel();
     }
 
@@ -182,6 +188,59 @@ class AuthenticationHandlerTest {
     }
 
     @Test
+    void retransmitsDuplicatePublishOnSessionRecovery() {
+        Session existing = new Session("client-1", 60, 10, registry);
+        sessions.put(existing);
+        qos2Store.trackOutbound("client-1", 42, new Qos2Record.OutboundMessage("test/a",
+                "hello".getBytes(StandardCharsets.UTF_8), false));
+
+        channel.writeInbound(connect("client-1", "alice", "secret", false));
+
+        MqttMessage connAck = channel.readOutbound();
+        assertThat(((MqttConnAckVariableHeader) connAck.variableHeader()).isSessionPresent()).isTrue();
+        MqttPublishMessage resent = channel.readOutbound();
+        assertThat(resent.fixedHeader().messageType()).isEqualTo(MqttMessageType.PUBLISH);
+        assertThat(resent.fixedHeader().isDup()).isTrue();
+        assertThat(resent.fixedHeader().qosLevel()).isEqualTo(MqttQoS.EXACTLY_ONCE);
+        assertThat(resent.variableHeader().topicName()).isEqualTo("test/a");
+        assertThat(resent.variableHeader().packetId()).isEqualTo(42);
+        assertThat(resent.payload().toString(StandardCharsets.UTF_8)).isEqualTo("hello");
+        ReferenceCountUtil.release(resent);
+    }
+
+    @Test
+    void retransmitsPubRelWhenClientAcknowledgedBeforeDisconnect() {
+        Session existing = new Session("client-1", 60, 10, registry);
+        sessions.put(existing);
+        qos2Store.trackOutbound("client-1", 43, new Qos2Record.OutboundMessage("test/a",
+                "hello".getBytes(StandardCharsets.UTF_8), false));
+        qos2Store.acknowledgeOutbound("client-1", 43);
+
+        channel.writeInbound(connect("client-1", "alice", "secret", false));
+
+        channel.readOutbound();
+        MqttMessage resent = channel.readOutbound();
+        assertThat(resent.fixedHeader().messageType()).isEqualTo(MqttMessageType.PUBREL);
+        assertThat(resent.fixedHeader().qosLevel()).isEqualTo(MqttQoS.AT_LEAST_ONCE);
+        assertThat(((io.netty.handler.codec.mqtt.MqttMessageIdVariableHeader) resent.variableHeader())
+                .messageId()).isEqualTo(43);
+        ReferenceCountUtil.release(resent);
+    }
+
+    @Test
+    void cleanStartDoesNotRetransmitPendingOutbound() {
+        qos2Store.trackOutbound("client-1", 44, new Qos2Record.OutboundMessage("test/a",
+                "hello".getBytes(StandardCharsets.UTF_8), false));
+
+        channel.writeInbound(connect("client-1", "alice", "secret", true));
+
+        channel.readOutbound();
+        Object resent = channel.readOutbound();
+        assertThat(resent).isNull();
+        assertThat(qos2Store.isOutboundPending("client-1", 44)).isFalse();
+    }
+
+    @Test
     void storesWillMessageFromConnect() {
         channel.writeInbound(MqttMessageBuilders.connect()
                 .protocolVersion(MqttVersion.MQTT_5)
@@ -237,7 +296,7 @@ class AuthenticationHandlerTest {
 
     private EmbeddedChannel newChannel() {
         return new EmbeddedChannel(new AuthenticationHandler(userStore, rateLimiter, sessions, subscriptions,
-                registry, qos2Store));
+                registry, qos2Handler));
     }
 
 }

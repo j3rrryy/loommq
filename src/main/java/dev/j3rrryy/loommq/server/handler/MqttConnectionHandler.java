@@ -18,6 +18,7 @@ import dev.j3rrryy.loommq.wal.Wal;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufUtil;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.codec.mqtt.MqttFixedHeader;
@@ -136,11 +137,12 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
 
         List<Delivery> targets = registry.findTargets(will.topic(), will.qos());
         try {
+            byte[] willPayload = ByteBufUtil.getBytes(will.payload());
             for (Delivery target : targets) {
                 int targetQos = target.qos();
                 int packetId = targetQos > 0 ? nextPacketId() : -1;
                 if (targetQos == 2) {
-                    qos2Handler.trackOutbound(target.channel(), packetId);
+                    qos2Handler.trackOutbound(target.channel(), packetId, will.topic(), willPayload, false);
                 }
                 Session session = target.channel().attr(AuthenticationHandler.SESSION_KEY).get();
                 if (targetQos > 0 && session != null) {

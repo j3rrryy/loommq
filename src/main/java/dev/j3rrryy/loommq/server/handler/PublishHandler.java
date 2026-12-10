@@ -17,6 +17,7 @@ import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
@@ -102,8 +103,7 @@ public final class PublishHandler extends SimpleChannelInboundHandler<MqttPublis
             return;
         }
 
-        byte[] payloadBytes = new byte[msg.payload().readableBytes()];
-        msg.payload().getBytes(msg.payload().readerIndex(), payloadBytes);
+        byte[] payloadBytes = ByteBufUtil.getBytes(msg.payload());
 
         WalMessage walMessage = new WalMessage(topic, Unpooled.wrappedBuffer(payloadBytes));
         try {
@@ -172,6 +172,10 @@ public final class PublishHandler extends SimpleChannelInboundHandler<MqttPublis
             copy.release();
         }
 
+        if (targetQos == 2) {
+            qos2Handler.trackOutbound(target.channel(), packetId, topic, ByteBufUtil.getBytes(payload), retain);
+        }
+
         if (targetQos > 0) {
             Session session = target.channel().attr(AuthenticationHandler.SESSION_KEY).get();
             if (session != null) {
@@ -180,9 +184,6 @@ public final class PublishHandler extends SimpleChannelInboundHandler<MqttPublis
                         pub.release();
                         droppedBackpressureCounter.increment();
                         return;
-                    }
-                    if (targetQos == 2) {
-                        qos2Handler.trackOutbound(target.channel(), packetId);
                     }
                     boolean isQueueEmpty = session.pendingMessages().isEmpty();
                     session.pendingMessages().add(pub);
@@ -197,9 +198,6 @@ public final class PublishHandler extends SimpleChannelInboundHandler<MqttPublis
                 }
                 session.inFlightCount().incrementAndGet();
             }
-        }
-        if (targetQos == 2) {
-            qos2Handler.trackOutbound(target.channel(), packetId);
         }
         deliveryTimer.record(() -> {
             var _ = target.channel().writeAndFlush(pub);

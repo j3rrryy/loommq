@@ -48,7 +48,7 @@ public final class MqttChannelInitializer extends ChannelInitializer<SocketChann
         pipeline.addLast("mqttDecoder", new MqttDecoder(MAX_BYTES_IN_MESSAGE, MAX_CLIENT_ID_LENGTH));
         pipeline.addLast("mqttEncoder", MqttEncoder.INSTANCE);
         pipeline.addLast("authentication", new AuthenticationHandler(userStore, rateLimiter, sessionRegistry,
-                registry, meterRegistry, qos2StateStore));
+                registry, meterRegistry, qos2Handler));
         pipeline.addLast("qos2Handler", qos2Handler);
         pipeline.addLast("publishHandler", new PublishHandler(registry, qos2Handler, wal, meterRegistry));
         pipeline.addLast("subscribeHandler", new SubscribeHandler(registry, wal));

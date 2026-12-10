@@ -6,9 +6,11 @@ import java.nio.charset.StandardCharsets;
 
 import dev.j3rrryy.loommq.auth.AuthenticationHandler;
 import dev.j3rrryy.loommq.broker.session.Session;
+import dev.j3rrryy.loommq.broker.wal.Qos2Record;
 import dev.j3rrryy.loommq.support.InMemoryWal;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.mqtt.MqttFixedHeader;
 import io.netty.handler.codec.mqtt.MqttMessage;
@@ -65,6 +67,11 @@ class Qos2HandlerTest {
                 .build();
     }
 
+    private void trackOutbound(int packetId) {
+        store.trackOutbound("client", packetId,
+                new Qos2Record.OutboundMessage("test/topic", "payload".getBytes(StandardCharsets.UTF_8), false));
+    }
+
     @BeforeEach
     void setUp() {
         registry = new SimpleMeterRegistry();
@@ -106,7 +113,7 @@ class Qos2HandlerTest {
 
     @Test
     void pubRecMovesOutboundToAwaitingPubComp() {
-        store.trackOutbound("client", 9);
+        trackOutbound(9);
 
         channel.writeInbound(pubRec(9));
 
@@ -119,7 +126,7 @@ class Qos2HandlerTest {
 
     @Test
     void pubCompCompletesOutboundAndReleasesInFlightSlot() {
-        store.trackOutbound("client", 9);
+        trackOutbound(9);
         session.inFlightCount().set(1);
 
         channel.writeInbound(pubComp(9));
@@ -177,10 +184,116 @@ class Qos2HandlerTest {
     @Test
     void tracksInboundAndOutboundStateThroughHandler() {
         handler.registerIncoming(channel, 5);
-        handler.trackOutbound(channel, 6);
+        handler.trackOutbound(channel, 6, "test/topic", "payload".getBytes(StandardCharsets.UTF_8), false);
 
         assertThat(handler.isIncomingDuplicate(channel, 5)).isTrue();
         assertThat(handler.isOutboundPending(channel, 6)).isTrue();
+    }
+
+    @Test
+    void retransmitsPendingPublishWithDupFlag() {
+        store.trackOutbound("client", 11,
+                new Qos2Record.OutboundMessage("test/a", "payload".getBytes(StandardCharsets.UTF_8), false));
+
+        handler.retransmit(channel.pipeline().context(Qos2Handler.class), "client");
+
+        MqttPublishMessage resent = channel.readOutbound();
+        assertThat(resent.fixedHeader().messageType()).isEqualTo(MqttMessageType.PUBLISH);
+        assertThat(resent.fixedHeader().isDup()).isTrue();
+        assertThat(resent.fixedHeader().qosLevel()).isEqualTo(MqttQoS.EXACTLY_ONCE);
+        assertThat(resent.variableHeader().packetId()).isEqualTo(11);
+        assertThat(resent.variableHeader().topicName()).isEqualTo("test/a");
+        assertThat(resent.payload().toString(StandardCharsets.UTF_8)).isEqualTo("payload");
+        assertThat(session.inFlightCount().get()).isEqualTo(1);
+        ReferenceCountUtil.release(resent);
+    }
+
+    @Test
+    void retransmitsPubRelForAwaitingPubComp() {
+        store.trackOutbound("client", 12,
+                new Qos2Record.OutboundMessage("test/a", "payload".getBytes(StandardCharsets.UTF_8), false));
+        store.acknowledgeOutbound("client", 12);
+
+        handler.retransmit(channel.pipeline().context(Qos2Handler.class), "client");
+
+        MqttMessage resent = channel.readOutbound();
+        assertThat(resent.fixedHeader().messageType()).isEqualTo(MqttMessageType.PUBREL);
+        assertThat(((MqttMessageIdVariableHeader) resent.variableHeader()).messageId()).isEqualTo(12);
+        assertThat(session.inFlightCount().get()).isEqualTo(1);
+        ReferenceCountUtil.release(resent);
+    }
+
+    @Test
+    void retransmitsNothingWithoutPendingState() {
+        handler.retransmit(channel.pipeline().context(Qos2Handler.class), "client");
+
+        Object outbound = channel.readOutbound();
+        assertThat(outbound).isNull();
+    }
+
+    @Test
+    void retransmissionKeepsPayloadForRepeatedReconnects() {
+        store.trackOutbound("client", 13,
+                new Qos2Record.OutboundMessage("test/a", "payload".getBytes(StandardCharsets.UTF_8), false));
+        ChannelHandlerContext ctx = channel.pipeline().context(Qos2Handler.class);
+
+        handler.retransmit(ctx, "client");
+        MqttPublishMessage first = channel.readOutbound();
+        ReferenceCountUtil.release(first);
+
+        handler.retransmit(ctx, "client");
+        MqttPublishMessage second = channel.readOutbound();
+
+        assertThat(second.payload().toString(StandardCharsets.UTF_8)).isEqualTo("payload");
+        assertThat(second.fixedHeader().isDup()).isTrue();
+        ReferenceCountUtil.release(second);
+    }
+
+    @Test
+    void retransmissionQueuesWhenReceiveMaximumExhausted() {
+        Session limited = new Session("client", 60, 1, registry);
+        channel.attr(AuthenticationHandler.SESSION_KEY).set(limited);
+        limited.inFlightCount().set(1);
+        store.trackOutbound("client", 14,
+                new Qos2Record.OutboundMessage("test/a", "payload".getBytes(StandardCharsets.UTF_8), false));
+
+        handler.retransmit(channel.pipeline().context(Qos2Handler.class), "client");
+
+        Object outbound = channel.readOutbound();
+        assertThat(outbound).isNull();
+        assertThat(limited.pendingMessages()).hasSize(1);
+        MqttPublishMessage queued = limited.pendingMessages().poll();
+        assertThat(queued.fixedHeader().isDup()).isTrue();
+        ReferenceCountUtil.release(queued);
+    }
+
+    @Test
+    void retransmissionWithoutSessionDoesNotFail() {
+        Qos2Handler standalone = new Qos2Handler(store);
+        EmbeddedChannel anonymous = new EmbeddedChannel(standalone);
+        store.trackOutbound(anonymous.id().asLongText(), 15,
+                new Qos2Record.OutboundMessage("test/a", "payload".getBytes(StandardCharsets.UTF_8), false));
+        try {
+            standalone.retransmit(anonymous.pipeline().context(Qos2Handler.class), anonymous.id().asLongText());
+
+            MqttPublishMessage resent = anonymous.readOutbound();
+            assertThat(resent.variableHeader().packetId()).isEqualTo(15);
+            ReferenceCountUtil.release(resent);
+        } finally {
+            anonymous.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void clearRemovesStateForClient() {
+        store.registerIncoming("client", 5);
+        store.trackOutbound("client", 6,
+                new Qos2Record.OutboundMessage("test/a", "payload".getBytes(StandardCharsets.UTF_8), false));
+
+        handler.clear("client");
+
+        assertThat(handler.isIncomingDuplicate(channel, 5)).isFalse();
+        assertThat(handler.isOutboundPending(channel, 6)).isFalse();
     }
 
     @Test
