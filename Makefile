@@ -1,4 +1,4 @@
-.PHONY: setup up down logs run test build clean clean-local
+.PHONY: setup up down logs run test build clean clean-local bench bench-append bench-read bench-replay bench-recovery bench-smoke
 
 setup:
 	@test -f config.yaml || cp examples/config.example.yaml config.yaml
@@ -20,7 +20,7 @@ test:
 	@./gradlew test
 
 build:
-	@./gradlew build
+	@./gradlew build jmhClasses
 
 clean:
 	@docker compose down -v
@@ -28,3 +28,21 @@ clean:
 clean-local:
 	@./gradlew clean
 	@rm -rf data
+
+bench:
+	@./gradlew jmh
+
+bench-append:
+	@./gradlew jmh -PjmhInclude='.*WalAppendBenchmark.*'
+
+bench-read:
+	@./gradlew jmh -PjmhInclude='.*WalReadBenchmark.*'
+
+bench-replay:
+	@./gradlew jmh -PjmhInclude='.*WalReplayBenchmark.*'
+
+bench-recovery:
+	@./gradlew jmh -PjmhInclude='.*WalRecoveryBenchmark.*'
+
+bench-smoke:
+	@./gradlew jmh -PjmhInclude='.*WalAppendBenchmark.*' -PjmhSmoke=true

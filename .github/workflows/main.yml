@@ -23,7 +23,7 @@ jobs:
           cache: gradle
 
       - name: Build, Lint and Test with Gradle
-        run: ./gradlew build
+        run: ./gradlew build jmhClasses
 
       - name: Upload Checkstyle report
         if: always()

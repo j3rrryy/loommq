@@ -4,6 +4,7 @@ plugins {
     id("jacoco")
     id("checkstyle")
     id("net.ltgt.errorprone") version "5.2.0"
+    id("me.champeau.jmh") version "0.7.4"
 }
 
 group = "dev.j3rrryy"
@@ -44,6 +45,9 @@ dependencies {
     testImplementation("org.assertj:assertj-core:3.27.7")
     testImplementation("com.hivemq:hivemq-mqtt-client:1.4.2")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
+    add("jmh", "org.openjdk.jmh:jmh-core:1.37")
+    add("jmh", "org.openjdk.jmh:jmh-generator-annprocess:1.37")
+    add("jmh", "ch.qos.logback:logback-classic:1.6.6")
 }
 
 application {
@@ -65,6 +69,18 @@ checkstyle {
     configFile = file("config/checkstyle/checkstyle.xml")
     isIgnoreFailures = false
     maxWarnings = 0
+}
+
+jmh {
+    if (project.hasProperty("jmhInclude")) {
+        includes = listOf(project.property("jmhInclude").toString())
+    }
+    if (project.hasProperty("jmhSmoke")) {
+        warmupIterations = 1
+        iterations = 1
+        fork = 1
+        timeOnIteration = "500ms"
+    }
 }
 
 tasks.test {
