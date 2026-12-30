@@ -14,6 +14,7 @@ import io.netty.handler.codec.mqtt.MqttMessageFactory;
 import io.netty.handler.codec.mqtt.MqttMessageIdVariableHeader;
 import io.netty.handler.codec.mqtt.MqttMessageType;
 import io.netty.handler.codec.mqtt.MqttProperties;
+import io.netty.handler.codec.mqtt.MqttPubReplyMessageVariableHeader;
 import io.netty.handler.codec.mqtt.MqttPublishMessage;
 import io.netty.handler.codec.mqtt.MqttPublishVariableHeader;
 import io.netty.handler.codec.mqtt.MqttQoS;
@@ -23,21 +24,17 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public final class Qos2Handler extends ChannelInboundHandlerAdapter {
 
+    private static final int ERROR_REASON_CODE = 0x80;
+
     private final Qos2StateStore store;
 
     public Qos2Handler(Qos2StateStore store) {
         this.store = store;
     }
 
-    private static String clientId(Channel channel) {
+    static String clientId(Channel channel) {
         Session session = channel.attr(AuthenticationHandler.SESSION_KEY).get();
         return session != null ? session.clientId() : channel.id().asLongText();
-    }
-
-    private static void incrementInFlight(Session session) {
-        if (session != null) {
-            session.inFlightCount().incrementAndGet();
-        }
     }
 
     private static MqttPublishMessage duplicatePublish(Qos2StateStore.PendingOutbound pending) {
@@ -56,6 +53,19 @@ public final class Qos2Handler extends ChannelInboundHandlerAdapter {
         );
     }
 
+    private static MqttMessage pubComp(int packetId) {
+        return MqttMessageFactory.newMessage(
+                new MqttFixedHeader(MqttMessageType.PUBCOMP, false, MqttQoS.AT_MOST_ONCE, false, 2),
+                MqttMessageIdVariableHeader.from(packetId),
+                null
+        );
+    }
+
+    private static boolean isRejected(MqttMessage msg) {
+        return msg.variableHeader() instanceof MqttPubReplyMessageVariableHeader header
+                && (header.reasonCode() & 0xFF) >= ERROR_REASON_CODE;
+    }
+
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
         if (!(msg instanceof MqttMessage mqttMsg) || mqttMsg.fixedHeader() == null) {
@@ -65,7 +75,7 @@ public final class Qos2Handler extends ChannelInboundHandlerAdapter {
 
         switch (mqttMsg.fixedHeader().messageType()) {
             case PUBACK -> {
-                onAck(ctx);
+                onPubAck(ctx);
                 ReferenceCountUtil.release(msg);
             }
             case PUBCOMP -> {
@@ -84,49 +94,44 @@ public final class Qos2Handler extends ChannelInboundHandlerAdapter {
         }
     }
 
-    private void onAck(ChannelHandlerContext ctx) {
+    private void onPubAck(ChannelHandlerContext ctx) {
         Session session = ctx.channel().attr(AuthenticationHandler.SESSION_KEY).get();
         if (session != null) {
-            if (session.inFlightCount().get() > 0) {
-                session.inFlightCount().decrementAndGet();
-            }
-            processPendingQueue(ctx, session);
+            flushPending(ctx, session);
         }
     }
 
     private void onPubComp(ChannelHandlerContext ctx, MqttMessage msg) {
         int packetId = ((MqttMessageIdVariableHeader) msg.variableHeader()).messageId();
         if (store.completeOutbound(clientId(ctx.channel()), packetId)) {
-            onAck(ctx);
+            onPubAck(ctx);
         }
     }
 
     private void onPubRec(ChannelHandlerContext ctx, MqttMessage msg) {
         int packetId = ((MqttMessageIdVariableHeader) msg.variableHeader()).messageId();
-        store.acknowledgeOutbound(clientId(ctx.channel()), packetId);
+        String clientId = clientId(ctx.channel());
+        if (isRejected(msg)) {
+            store.completeOutbound(clientId, packetId);
+            onPubAck(ctx);
+            return;
+        }
+        store.acknowledgeOutbound(clientId, packetId);
         var _ = ctx.writeAndFlush(pubRel(packetId));
     }
 
     private void onPubRel(ChannelHandlerContext ctx, MqttMessage msg) {
         int packetId = ((MqttMessageIdVariableHeader) msg.variableHeader()).messageId();
         store.completeIncoming(clientId(ctx.channel()), packetId);
-
-        MqttMessage pubComp = MqttMessageFactory.newMessage(
-                new MqttFixedHeader(MqttMessageType.PUBCOMP, false, MqttQoS.AT_MOST_ONCE, false, 2),
-                MqttMessageIdVariableHeader.from(packetId),
-                null
-        );
-        var _ = ctx.writeAndFlush(pubComp);
+        var _ = ctx.writeAndFlush(pubComp(packetId));
     }
 
-    private void processPendingQueue(ChannelHandlerContext ctx, Session session) {
-        boolean hadPending = !session.pendingMessages().isEmpty();
-        while (session.inFlightCount().get() < session.receiveMaximum() && !session.pendingMessages().isEmpty()) {
-            MqttPublishMessage pending = session.pendingMessages().poll();
-            session.inFlightCount().incrementAndGet();
-            var _ = ctx.writeAndFlush(pending);
+    private void flushPending(ChannelHandlerContext ctx, Session session) {
+        boolean hadPending = session.pendingCount() > 0;
+        for (MqttPublishMessage message : session.releaseInFlightSlot()) {
+            var _ = ctx.writeAndFlush(message);
         }
-        if (hadPending && session.pendingMessages().isEmpty()) {
+        if (hadPending && session.pendingCount() == 0) {
             log.info("Backpressure resolved for client {}", NetworkUtils.remoteAddress(ctx.channel()));
         }
     }
@@ -139,36 +144,35 @@ public final class Qos2Handler extends ChannelInboundHandlerAdapter {
         store.registerIncoming(clientId(channel), packetId);
     }
 
-    public void trackOutbound(Channel channel, int packetId, String topic, byte[] payload, boolean retain) {
-        store.trackOutbound(clientId(channel), packetId, new Qos2Record.OutboundMessage(topic, payload, retain));
-    }
-
-    public boolean isOutboundPending(Channel channel, int packetId) {
-        return store.isOutboundPending(clientId(channel), packetId);
-    }
-
     public void clear(String clientId) {
         store.clear(clientId);
+    }
+
+    public void clearIncoming(String clientId) {
+        store.clearIncoming(clientId);
     }
 
     public void retransmit(ChannelHandlerContext ctx, String clientId) {
         Session session = ctx.channel().attr(AuthenticationHandler.SESSION_KEY).get();
         for (Qos2StateStore.PendingOutbound pending : store.pendingOutbound(clientId)) {
-            if (pending.phase() == Qos2Record.Phase.OUTBOUND_AWAITING_PUBREC) {
-                MqttPublishMessage publish = duplicatePublish(pending);
-                if (session != null && session.inFlightCount().get() >= session.receiveMaximum()) {
-                    session.pendingMessages().add(publish);
-                    continue;
+            if (pending.phase() != Qos2Record.Phase.OUTBOUND_AWAITING_PUBREC) {
+                if (session != null) {
+                    session.acquireInFlightSlot();
                 }
-                incrementInFlight(session);
-                var _ = ctx.write(publish);
-            } else {
-                incrementInFlight(session);
                 var _ = ctx.write(pubRel(pending.packetId()));
+                continue;
+            }
+            MqttPublishMessage publish = duplicatePublish(pending);
+            Session.Admission admission = session == null
+                    ? Session.Admission.SENT
+                    : session.admit(publish);
+            if (admission == Session.Admission.DROPPED) {
+                publish.release();
+            } else if (admission == Session.Admission.SENT) {
+                var _ = ctx.write(publish);
             }
         }
         ctx.flush();
     }
 
 }
-

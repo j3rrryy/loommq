@@ -126,6 +126,27 @@ class Qos2StateStoreTest {
     }
 
     @Test
+    void clearIncomingKeepsOutboundState() {
+        Qos2StateStore store = new Qos2StateStore(new InMemoryWal());
+        store.registerIncoming("client", 1);
+        store.trackOutbound("client", 2, message("test/a", "payload", false));
+
+        store.clearIncoming("client");
+
+        assertThat(store.isIncomingPending("client", 1)).isFalse();
+        assertThat(store.isAwaitingPubRec("client", 2)).isTrue();
+    }
+
+    @Test
+    void clearIncomingWithoutStateDoesNotAppendRecord() {
+        InMemoryWal wal = new InMemoryWal();
+
+        new Qos2StateStore(wal).clearIncoming("client");
+
+        assertThat(wal.records()).isEmpty();
+    }
+
+    @Test
     void clearWithoutStateDoesNotAppendRecord() {
         InMemoryWal wal = new InMemoryWal();
         Qos2StateStore store = new Qos2StateStore(wal);

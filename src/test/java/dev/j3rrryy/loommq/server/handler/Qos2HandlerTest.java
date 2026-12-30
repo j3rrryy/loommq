@@ -18,6 +18,8 @@ import io.netty.handler.codec.mqtt.MqttMessageBuilders;
 import io.netty.handler.codec.mqtt.MqttMessageFactory;
 import io.netty.handler.codec.mqtt.MqttMessageIdVariableHeader;
 import io.netty.handler.codec.mqtt.MqttMessageType;
+import io.netty.handler.codec.mqtt.MqttProperties;
+import io.netty.handler.codec.mqtt.MqttPubReplyMessageVariableHeader;
 import io.netty.handler.codec.mqtt.MqttPublishMessage;
 import io.netty.handler.codec.mqtt.MqttQoS;
 import io.netty.util.ReferenceCountUtil;
@@ -78,7 +80,7 @@ class Qos2HandlerTest {
         InMemoryWal wal = new InMemoryWal();
         store = new Qos2StateStore(wal);
         handler = new Qos2Handler(store);
-        session = new Session("client", 0, 10, registry);
+        session = new Session("client", 0, 10);
         channel = new EmbeddedChannel(handler);
         channel.attr(AuthenticationHandler.SESSION_KEY).set(session);
     }
@@ -127,67 +129,107 @@ class Qos2HandlerTest {
     @Test
     void pubCompCompletesOutboundAndReleasesInFlightSlot() {
         trackOutbound(9);
-        session.inFlightCount().set(1);
+        session.acquireInFlightSlot();
 
         channel.writeInbound(pubComp(9));
 
         assertThat(store.isOutboundPending("client", 9)).isFalse();
-        assertThat(session.inFlightCount().get()).isZero();
+        Object outbound = channel.readOutbound();
+        assertThat(outbound).isNull();
+        assertThat(session.inFlightCount()).isZero();
     }
 
     @Test
     void unknownPubCompDoesNotMakeInFlightNegative() {
         channel.writeInbound(pubComp(99));
 
-        assertThat(session.inFlightCount().get()).isZero();
+        assertThat(session.inFlightCount()).isZero();
+    }
+
+    @Test
+    void rejectedPubRecDiscardsOutboundMessage() {
+        trackOutbound(9);
+        session.acquireInFlightSlot();
+        MqttMessage rejected = new MqttMessage(
+                new MqttFixedHeader(MqttMessageType.PUBREC, false, MqttQoS.AT_MOST_ONCE, false, 3),
+                new MqttPubReplyMessageVariableHeader(9, (byte) 0x80, MqttProperties.NO_PROPERTIES));
+
+        channel.writeInbound(rejected);
+
+        Object outbound = channel.readOutbound();
+        assertThat(outbound).isNull();
+        assertThat(store.isOutboundPending("client", 9)).isFalse();
+        assertThat(session.inFlightCount()).isZero();
     }
 
     @Test
     void pubAckReleasesInFlightSlotAndFlushesPendingQueue() {
-        session.inFlightCount().set(1);
+        Session limited = saturatedSession("limited", 1);
         MqttPublishMessage pending = publish(2, "queued");
-        session.pendingMessages().add(pending);
+        assertThat(limited.admit(pending)).isEqualTo(Session.Admission.QUEUED);
 
         channel.writeInbound(pubAck(1));
 
         MqttMessage flushed = channel.readOutbound();
         assertThat(flushed).isSameAs(pending);
-        assertThat(session.pendingMessages()).isEmpty();
-        assertThat(session.inFlightCount().get()).isEqualTo(1);
+        assertThat(limited.pendingCount()).isZero();
+        assertThat(limited.inFlightCount()).isEqualTo(1);
         ReferenceCountUtil.release(flushed);
     }
 
     @Test
     void flushesPendingQueueUntilReceiveMaximum() {
-        Session limited = new Session("limited", 0, 2, registry);
-        channel.attr(AuthenticationHandler.SESSION_KEY).set(limited);
-        limited.inFlightCount().set(1);
+        Session limited = saturatedSession("limited", 2);
+        limited.acquireInFlightSlot();
         MqttPublishMessage first = publish(2, "first");
         MqttPublishMessage second = publish(3, "second");
         MqttPublishMessage third = publish(4, "third");
-        limited.pendingMessages().add(first);
-        limited.pendingMessages().add(second);
-        limited.pendingMessages().add(third);
+        assertThat(limited.admit(first)).isEqualTo(Session.Admission.QUEUED);
+        limited.admit(second);
+        limited.admit(third);
 
         channel.writeInbound(pubAck(1));
 
-        assertThat(limited.inFlightCount().get()).isEqualTo(2);
-        assertThat(limited.pendingMessages()).hasSize(1);
+        assertThat(limited.inFlightCount()).isEqualTo(2);
+        assertThat(limited.pendingCount()).isEqualTo(2);
         MqttMessage flushedFirst = channel.readOutbound();
-        MqttMessage flushedSecond = channel.readOutbound();
+        Object flushedSecond = channel.readOutbound();
         assertThat(flushedFirst).isSameAs(first);
-        assertThat(flushedSecond).isSameAs(second);
+        assertThat(flushedSecond).isNull();
         ReferenceCountUtil.release(flushedFirst);
-        ReferenceCountUtil.release(flushedSecond);
+
+        channel.writeInbound(pubAck(1));
+
+        MqttMessage flushedNext = channel.readOutbound();
+        assertThat(flushedNext).isSameAs(second);
+        assertThat(limited.pendingCount()).isEqualTo(1);
+        limited.clearPending();
+        ReferenceCountUtil.release(flushedNext);
     }
 
     @Test
-    void tracksInboundAndOutboundStateThroughHandler() {
+    void tracksInboundStateThroughHandler() {
         handler.registerIncoming(channel, 5);
-        handler.trackOutbound(channel, 6, "test/topic", "payload".getBytes(StandardCharsets.UTF_8), false);
 
         assertThat(handler.isIncomingDuplicate(channel, 5)).isTrue();
-        assertThat(handler.isOutboundPending(channel, 6)).isTrue();
+    }
+
+    @Test
+    void clearIncomingDropsStateOfClosedConnection() {
+        handler.registerIncoming(channel, 5);
+        handler.registerIncoming(channel, 6);
+
+        handler.clearIncoming("client");
+
+        assertThat(handler.isIncomingDuplicate(channel, 5)).isFalse();
+        assertThat(handler.isIncomingDuplicate(channel, 6)).isFalse();
+    }
+
+    private Session saturatedSession(String clientId, int receiveMaximum) {
+        Session limited = new Session(clientId, 0, receiveMaximum);
+        limited.acquireInFlightSlot();
+        channel.attr(AuthenticationHandler.SESSION_KEY).set(limited);
+        return limited;
     }
 
     @Test
@@ -204,7 +246,7 @@ class Qos2HandlerTest {
         assertThat(resent.variableHeader().packetId()).isEqualTo(11);
         assertThat(resent.variableHeader().topicName()).isEqualTo("test/a");
         assertThat(resent.payload().toString(StandardCharsets.UTF_8)).isEqualTo("payload");
-        assertThat(session.inFlightCount().get()).isEqualTo(1);
+        assertThat(session.inFlightCount()).isEqualTo(1);
         ReferenceCountUtil.release(resent);
     }
 
@@ -219,7 +261,7 @@ class Qos2HandlerTest {
         MqttMessage resent = channel.readOutbound();
         assertThat(resent.fixedHeader().messageType()).isEqualTo(MqttMessageType.PUBREL);
         assertThat(((MqttMessageIdVariableHeader) resent.variableHeader()).messageId()).isEqualTo(12);
-        assertThat(session.inFlightCount().get()).isEqualTo(1);
+        assertThat(session.inFlightCount()).isEqualTo(1);
         ReferenceCountUtil.release(resent);
     }
 
@@ -251,9 +293,7 @@ class Qos2HandlerTest {
 
     @Test
     void retransmissionQueuesWhenReceiveMaximumExhausted() {
-        Session limited = new Session("client", 60, 1, registry);
-        channel.attr(AuthenticationHandler.SESSION_KEY).set(limited);
-        limited.inFlightCount().set(1);
+        Session limited = saturatedSession("client", 1);
         store.trackOutbound("client", 14,
                 new Qos2Record.OutboundMessage("test/a", "payload".getBytes(StandardCharsets.UTF_8), false));
 
@@ -261,9 +301,13 @@ class Qos2HandlerTest {
 
         Object outbound = channel.readOutbound();
         assertThat(outbound).isNull();
-        assertThat(limited.pendingMessages()).hasSize(1);
-        MqttPublishMessage queued = limited.pendingMessages().poll();
+        assertThat(limited.pendingCount()).isEqualTo(1);
+
+        channel.writeInbound(pubAck(1));
+
+        MqttPublishMessage queued = channel.readOutbound();
         assertThat(queued.fixedHeader().isDup()).isTrue();
+        assertThat(queued.variableHeader().packetId()).isEqualTo(14);
         ReferenceCountUtil.release(queued);
     }
 
@@ -293,15 +337,16 @@ class Qos2HandlerTest {
         handler.clear("client");
 
         assertThat(handler.isIncomingDuplicate(channel, 5)).isFalse();
-        assertThat(handler.isOutboundPending(channel, 6)).isFalse();
+        assertThat(store.isOutboundPending("client", 6)).isFalse();
     }
 
     @Test
     void fallsBackToChannelIdWithoutSession() {
-        EmbeddedChannel anonymous = new EmbeddedChannel(handler);
+        Qos2Handler standalone = new Qos2Handler(store);
+        EmbeddedChannel anonymous = new EmbeddedChannel(standalone);
         try {
-            handler.registerIncoming(anonymous, 1);
-            assertThat(handler.isIncomingDuplicate(anonymous, 1)).isTrue();
+            standalone.registerIncoming(anonymous, 1);
+            assertThat(standalone.isIncomingDuplicate(anonymous, 1)).isTrue();
         } finally {
             anonymous.finishAndReleaseAll();
         }

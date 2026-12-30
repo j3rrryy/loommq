@@ -13,6 +13,7 @@ import dev.j3rrryy.loommq.config.Config;
 import dev.j3rrryy.loommq.config.ConfigLoader;
 import dev.j3rrryy.loommq.server.MetricsServer;
 import dev.j3rrryy.loommq.server.MqttServer;
+import dev.j3rrryy.loommq.server.handler.MessageDelivery;
 import dev.j3rrryy.loommq.server.handler.Qos2StateStore;
 import dev.j3rrryy.loommq.wal.FileWal;
 import dev.j3rrryy.loommq.wal.Wal;
@@ -35,7 +36,7 @@ public final class Application implements AutoCloseable {
     private final MetricsServer metricsServer;
     private final JvmGcMetrics jvmGcMetrics;
     private final Config config;
-    private final AtomicBoolean isClosed = new AtomicBoolean(false);
+    private final AtomicBoolean isClosed = new AtomicBoolean();
 
     public Application(Path configPath) {
         this.config = new ConfigLoader().load(configPath);
@@ -59,18 +60,17 @@ public final class Application implements AutoCloseable {
         SessionRegistry sessionRegistry = new SessionRegistry(meterRegistry);
         this.wal = new FileWal(config.walFile(), meterRegistry);
         Qos2StateStore qos2StateStore = new Qos2StateStore(wal);
+        MessageDelivery delivery = new MessageDelivery(qos2StateStore, meterRegistry);
 
         this.server = new MqttServer(config, userStore, rateLimiter, registry, wal, sessionRegistry,
-                meterRegistry, activeConnections, isReady, qos2StateStore);
+                meterRegistry, activeConnections, isReady, qos2StateStore, delivery);
         this.metricsServer = new MetricsServer(meterRegistry, isReady);
     }
 
     public int run() {
         Runtime.getRuntime().addShutdownHook(new Thread(this::close, "loommq-shutdown"));
         try {
-            log.info("Starting LoomMQ");
-            metricsServer.start(config.host(), config.metricsPort());
-            server.start();
+            start();
             server.awaitShutdown();
             return 0;
         } catch (InterruptedException e) {
@@ -78,9 +78,15 @@ public final class Application implements AutoCloseable {
             log.info("LoomMQ interrupted, shutting down");
             return 0;
         } catch (Exception e) {
-            log.error("Failed to start LoomMQ: {}", e.getMessage());
+            log.error("Failed to start LoomMQ", e);
             return 1;
         }
+    }
+
+    public void start() throws InterruptedException {
+        log.info("Starting LoomMQ");
+        metricsServer.start(config.host(), config.metricsPort());
+        server.start();
     }
 
     @Override

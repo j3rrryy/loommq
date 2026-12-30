@@ -1,6 +1,5 @@
 package dev.j3rrryy.loommq.server.handler;
 
-import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import dev.j3rrryy.loommq.auth.AuthenticationHandler;
@@ -17,8 +16,7 @@ import dev.j3rrryy.loommq.server.NetworkUtils;
 import dev.j3rrryy.loommq.wal.Wal;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
-import io.netty.buffer.ByteBuf;
-import io.netty.buffer.ByteBufUtil;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.codec.mqtt.MqttFixedHeader;
@@ -26,6 +24,7 @@ import io.netty.handler.codec.mqtt.MqttMessage;
 import io.netty.handler.codec.mqtt.MqttMessageBuilders;
 import io.netty.handler.codec.mqtt.MqttMessageType;
 import io.netty.handler.codec.mqtt.MqttQoS;
+import io.netty.handler.codec.mqtt.MqttReasonCodes;
 import io.netty.handler.timeout.IdleStateEvent;
 import lombok.extern.slf4j.Slf4j;
 
@@ -38,20 +37,21 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
     private final SubscriptionRegistry registry;
     private final Wal wal;
     private final SessionRegistry sessionRegistry;
+    private final Qos2StateStore qos2Store;
+    private final MessageDelivery delivery;
     private final AtomicInteger activeConnections;
     private final Counter connectionsTotal;
-    private final Qos2Handler qos2Handler;
-    private final AtomicInteger outboundPacketIdGenerator = new AtomicInteger(1);
 
     public MqttConnectionHandler(SubscriptionRegistry registry, Wal wal, SessionRegistry sessionRegistry,
-                                 MeterRegistry meterRegistry, AtomicInteger activeConnections,
-                                 Qos2Handler qos2Handler) {
+                                 Qos2StateStore qos2Store, MessageDelivery delivery, MeterRegistry meterRegistry,
+                                 AtomicInteger activeConnections) {
         this.registry = registry;
         this.wal = wal;
         this.sessionRegistry = sessionRegistry;
+        this.qos2Store = qos2Store;
+        this.delivery = delivery;
         this.activeConnections = activeConnections;
         this.connectionsTotal = Counter.builder("loommq.connections.total").register(meterRegistry);
-        this.qos2Handler = qos2Handler;
     }
 
     @Override
@@ -71,8 +71,11 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
         }
 
         Session session = ctx.channel().attr(AuthenticationHandler.SESSION_KEY).get();
-        if (session != null && session.sessionExpiryInterval() == 0) {
-            sessionRegistry.remove(session.clientId(), session);
+        if (session != null && session.detach(ctx.channel())) {
+            qos2Store.clearIncoming(session.clientId());
+            if (session.sessionExpiryInterval() == 0) {
+                sessionRegistry.remove(session.clientId(), session);
+            }
         }
         registry.removeChannel(ctx.channel());
     }
@@ -85,6 +88,13 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
         switch (msg.fixedHeader().messageType()) {
             case PINGREQ -> {
                 var _ = ctx.writeAndFlush(PINGRESP);
+            }
+            case CONNECT -> {
+                log.warn("Rejecting repeated CONNECT from {}", NetworkUtils.remoteAddress(ctx.channel()));
+                MqttMessage disconnect = MqttMessageBuilders.disconnect()
+                        .reasonCode(MqttReasonCodes.Disconnect.PROTOCOL_ERROR.byteValue())
+                        .build();
+                var _ = ctx.writeAndFlush(disconnect).addListener(ChannelFutureListener.CLOSE);
             }
             case DISCONNECT -> {
                 WillMessage will = ctx.channel().attr(WillMessage.WILL_KEY).getAndSet(null);
@@ -105,7 +115,9 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
         if (evt instanceof IdleStateEvent) {
             log.debug("Client idle timeout: {}", NetworkUtils.remoteAddress(ctx.channel()));
             var _ = ctx.close();
+            return;
         }
+        ctx.fireUserEventTriggered(evt);
     }
 
     @Override
@@ -123,61 +135,27 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
         }
 
         log.info("Publishing Will message for topic '{}'", will.topic());
-        WalMessage walMsg = new WalMessage(will.topic(), will.payload());
-        wal.append(walMsg.toBytes());
-
-        if (will.retain()) {
-            if (will.payload().readableBytes() == 0) {
-                registry.clearRetained(will.topic());
-            } else {
-                registry.storeRetained(will.topic(),
-                        new RetainedMessage(will.payload().retainedDuplicate(), will.qos(), 0));
-            }
-        }
-
-        List<Delivery> targets = registry.findTargets(will.topic(), will.qos());
         try {
-            byte[] willPayload = ByteBufUtil.getBytes(will.payload());
-            for (Delivery target : targets) {
-                int targetQos = target.qos();
-                int packetId = targetQos > 0 ? nextPacketId() : -1;
-                if (targetQos == 2) {
-                    qos2Handler.trackOutbound(target.channel(), packetId, will.topic(), willPayload, false);
-                }
-                Session session = target.channel().attr(AuthenticationHandler.SESSION_KEY).get();
-                if (targetQos > 0 && session != null) {
-                    session.inFlightCount().incrementAndGet();
-                }
-
-                MqttMessageBuilders.PublishBuilder builder = MqttMessageBuilders.publish()
-                        .topicName(will.topic())
-                        .qos(MqttQoS.valueOf(targetQos))
-                        .retained(false);
-
-                ByteBuf copy = will.payload().retainedDuplicate();
-                MqttMessage pub;
-                try {
-                    builder.payload(copy);
-                    if (targetQos > 0) {
-                        builder.messageId(packetId);
-                    }
-                    pub = builder.build();
-                } finally {
-                    copy.release();
-                }
-                var _ = target.channel().writeAndFlush(pub);
+            wal.append(new WalMessage(will.topic(), will.payload()).toBytes());
+            storeRetainedWill(will);
+            for (Delivery target : registry.findTargets(will.topic(), will.qos())) {
+                delivery.deliver(target.channel(), will.topic(), target.qos(), false, will.payload());
             }
         } finally {
             will.payload().release();
         }
     }
 
-    private int nextPacketId() {
-        int id;
-        do {
-            id = Math.floorMod(outboundPacketIdGenerator.incrementAndGet(), 65535);
-        } while (id == 0);
-        return id;
+    private void storeRetainedWill(WillMessage will) {
+        if (!will.retain()) {
+            return;
+        }
+        if (will.payload().readableBytes() == 0) {
+            registry.clearRetained(will.topic());
+        } else {
+            registry.storeRetained(will.topic(),
+                    new RetainedMessage(will.payload().retainedDuplicate(), will.qos(), 0));
+        }
     }
 
 }

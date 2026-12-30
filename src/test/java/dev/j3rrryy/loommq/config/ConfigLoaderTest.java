@@ -54,6 +54,19 @@ class ConfigLoaderTest {
     }
 
     @Test
+    void mergesPartialRateLimitWithDefaults() throws IOException {
+        Path path = tempDir.resolve("config.yaml");
+        Files.writeString(path, """
+                rateLimit:
+                  maxAttempts: 10
+                """);
+
+        Config config = new ConfigLoader().load(path);
+
+        assertThat(config.rateLimit()).isEqualTo(new Config.RateLimitConfig(10, 60, 300));
+    }
+
+    @Test
     void readsFullConfig() throws IOException {
         Path path = tempDir.resolve("config.yaml");
         Files.writeString(path, """

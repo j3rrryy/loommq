@@ -42,6 +42,7 @@ dependencies {
     testImplementation(platform("org.junit:junit-bom:6.1.3"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testImplementation("org.assertj:assertj-core:3.27.7")
+    testImplementation("com.hivemq:hivemq-mqtt-client:1.4.2")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 

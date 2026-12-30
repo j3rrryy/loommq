@@ -99,13 +99,12 @@ class PublishHandlerTest {
         registry = new SimpleMeterRegistry();
         wal = new InMemoryWal();
         store = new Qos2StateStore(wal);
-        Qos2Handler qos2Handler = new Qos2Handler(store);
         subscriptions = new SubscriptionRegistry(registry);
-        Session publisherSession = new Session("publisher", 0, 10, registry);
-        subscriberSession = new Session("subscriber", 0, 10, registry);
+        Session publisherSession = new Session("publisher", 0, 10);
+        subscriberSession = new Session("subscriber", 0, 10);
         User user = new User("user", "hash", List.of(new Permission(Permission.Action.ALL, "#")));
         publisher = new EmbeddedChannel(new Qos2Handler(store),
-                new PublishHandler(subscriptions, qos2Handler, wal, registry));
+                new PublishHandler(subscriptions, store, wal, new MessageDelivery(store, registry), registry));
         subscriber = new EmbeddedChannel(new Qos2Handler(store));
         publisher.attr(AuthenticationHandler.USER_KEY).set(user);
         publisher.attr(AuthenticationHandler.SESSION_KEY).set(publisherSession);
@@ -147,7 +146,7 @@ class PublishHandlerTest {
         assertThat(((MqttMessageIdVariableHeader) pubAck.variableHeader()).messageId()).isEqualTo(7);
         MqttMessage delivered = subscriber.readOutbound();
         assertThat(delivered.fixedHeader().qosLevel()).isEqualTo(MqttQoS.AT_LEAST_ONCE);
-        assertThat(subscriberSession.inFlightCount().get()).isEqualTo(1);
+        assertThat(subscriberSession.inFlightCount()).isEqualTo(1);
         ReferenceCountUtil.release(pubAck);
         ReferenceCountUtil.release(delivered);
     }
@@ -196,7 +195,7 @@ class PublishHandlerTest {
         int packetId = delivered.variableHeader().packetId();
         assertThat(delivered.fixedHeader().qosLevel()).isEqualTo(MqttQoS.EXACTLY_ONCE);
         assertThat(store.isAwaitingPubRec("subscriber", packetId)).isTrue();
-        assertThat(subscriberSession.inFlightCount().get()).isEqualTo(1);
+        assertThat(subscriberSession.inFlightCount()).isEqualTo(1);
         List<Qos2StateStore.PendingOutbound> pending = store.pendingOutbound("subscriber");
         assertThat(pending).hasSize(1);
         assertThat(pending.getFirst().topic()).isEqualTo("test/a");
@@ -290,24 +289,57 @@ class PublishHandlerTest {
 
     @Test
     void backpressureQueuesMessageAndFlushesOnAck() {
-        Session limited = new Session("subscriber", 0, 1, registry);
+        Session limited = new Session("subscriber", 0, 1);
         subscriber.attr(AuthenticationHandler.SESSION_KEY).set(limited);
-        limited.inFlightCount().set(1);
         subscriptions.subscribe(subscriber, "test/#", 1, null);
 
-        publisher.writeInbound(publish("test/a", MqttQoS.AT_LEAST_ONCE, 1, "hello"));
+        publisher.writeInbound(publish("test/a", MqttQoS.AT_LEAST_ONCE, 1, "first"));
+        publisher.writeInbound(publish("test/a", MqttQoS.AT_LEAST_ONCE, 2, "second"));
 
-        MqttMessage pubAck = publisher.readOutbound();
+        MqttPublishMessage first = subscriber.readOutbound();
+        assertThat(first.payload().toString(StandardCharsets.UTF_8)).isEqualTo("first");
         Object queued = subscriber.readOutbound();
         assertThat(queued).isNull();
-        assertThat(limited.pendingMessages()).hasSize(1);
+        assertThat(limited.inFlightCount()).isEqualTo(1);
+        assertThat(limited.pendingCount()).isEqualTo(1);
+        assertThat(registry.counter("loommq.backpressure.events").count()).isEqualTo(1.0);
 
-        subscriber.writeInbound(pubAck(9));
+        subscriber.writeInbound(pubAck(first.variableHeader().packetId()));
+
+        MqttPublishMessage second = subscriber.readOutbound();
+        assertThat(second.payload().toString(StandardCharsets.UTF_8)).isEqualTo("second");
+        assertThat(second.variableHeader().packetId()).isNotEqualTo(first.variableHeader().packetId());
+        assertThat(limited.inFlightCount()).isEqualTo(1);
+        assertThat(limited.pendingCount()).isZero();
+        ReferenceCountUtil.release(first);
+        ReferenceCountUtil.release(second);
+    }
+
+    @Test
+    void dropsMessageWhenPendingQueueIsFull() {
+        Session limited = new Session("subscriber", 0, 1);
+        subscriber.attr(AuthenticationHandler.SESSION_KEY).set(limited);
+        subscriptions.subscribe(subscriber, "test/#", 1, null);
+        limited.acquireInFlightSlot();
+        for (int i = 0; i < Session.MAX_PENDING_MESSAGES; i++) {
+            publisher.writeInbound(publish("test/a", MqttQoS.AT_LEAST_ONCE, i + 1, "queued"));
+        }
+
+        publisher.writeInbound(publish("test/a", MqttQoS.AT_LEAST_ONCE, 1, "overflow"));
+
+        assertThat(registry.counter("loommq.messages.dropped", "reason", "backpressure").count())
+                .isEqualTo(1.0);
+        assertThat(limited.pendingCount()).isEqualTo(Session.MAX_PENDING_MESSAGES);
+    }
+
+    @Test
+    void forwardsRetainedPublishWithoutRetainFlag() {
+        subscriptions.subscribe(subscriber, "test/#", 0, null);
+
+        publisher.writeInbound(publishRetained("test/a", "retained", 0));
 
         MqttPublishMessage delivered = subscriber.readOutbound();
-        assertThat(delivered).isNotNull();
-        assertThat(limited.pendingMessages()).isEmpty();
-        ReferenceCountUtil.release(pubAck);
+        assertThat(delivered.fixedHeader().isRetain()).isFalse();
         ReferenceCountUtil.release(delivered);
     }
 

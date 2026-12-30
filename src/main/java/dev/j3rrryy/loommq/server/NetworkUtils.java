@@ -16,4 +16,11 @@ public final class NetworkUtils {
         return String.valueOf(address);
     }
 
+    public static String ip(Channel channel) {
+        if (channel.remoteAddress() instanceof InetSocketAddress inet) {
+            return String.valueOf(inet.getAddress());
+        }
+        return "unknown";
+    }
+
 }

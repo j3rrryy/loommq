@@ -105,6 +105,7 @@ public record Qos2Record(String clientId, int packetId, Phase phase, OutboundMes
         }
     }
 
+    @SuppressWarnings("ArrayRecordComponent")
     public record OutboundMessage(String topic, byte[] payload, boolean retain) {
 
     }

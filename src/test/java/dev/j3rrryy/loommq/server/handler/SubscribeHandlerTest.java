@@ -37,6 +37,7 @@ class SubscribeHandlerTest {
     private SimpleMeterRegistry registry;
     private InMemoryWal wal;
     private SubscriptionRegistry subscriptions;
+    private Qos2StateStore store;
     private Session session;
     private EmbeddedChannel channel;
 
@@ -64,9 +65,11 @@ class SubscribeHandlerTest {
         registry = new SimpleMeterRegistry();
         wal = new InMemoryWal();
         subscriptions = new SubscriptionRegistry(registry);
-        session = new Session("subscriber", 0, 10, registry);
+        store = new Qos2StateStore(wal);
+        session = new Session("subscriber", 0, 10);
         User user = new User("user", "hash", List.of(new Permission(Permission.Action.ALL, "#")));
-        channel = new EmbeddedChannel(new SubscribeHandler(subscriptions, wal));
+        channel = new EmbeddedChannel(new SubscribeHandler(subscriptions, wal,
+                new MessageDelivery(store, registry)));
         channel.attr(AuthenticationHandler.USER_KEY).set(user);
         channel.attr(AuthenticationHandler.SESSION_KEY).set(session);
     }
@@ -164,6 +167,35 @@ class SubscribeHandlerTest {
         assertThat(retained.fixedHeader().qosLevel()).isEqualTo(MqttQoS.AT_LEAST_ONCE);
         assertThat(retained.variableHeader().packetId()).isPositive();
         ReferenceCountUtil.release(subAck);
+        ReferenceCountUtil.release(retained);
+    }
+
+    @Test
+    void retainedMessagesRespectSubscriptionQosAndCountAsInFlight() {
+        ByteBuf payload = Unpooled.copiedBuffer("retained", StandardCharsets.UTF_8);
+        subscriptions.storeRetained("test/a", new RetainedMessage(payload, 2, 0));
+
+        channel.writeInbound(subscribe(1, "test/#", MqttQoS.AT_LEAST_ONCE));
+
+        channel.readOutbound();
+        MqttPublishMessage retained = channel.readOutbound();
+        assertThat(retained.fixedHeader().qosLevel()).isEqualTo(MqttQoS.AT_LEAST_ONCE);
+        assertThat(retained.fixedHeader().isRetain()).isTrue();
+        assertThat(session.inFlightCount()).isEqualTo(1);
+        assertThat(subscriptions.retainedCount()).isEqualTo(1);
+        ReferenceCountUtil.release(retained);
+    }
+
+    @Test
+    void retainedQos2MessageIsTrackedForRetransmission() {
+        ByteBuf payload = Unpooled.copiedBuffer("retained", StandardCharsets.UTF_8);
+        subscriptions.storeRetained("test/a", new RetainedMessage(payload, 2, 0));
+
+        channel.writeInbound(subscribe(1, "test/a", MqttQoS.EXACTLY_ONCE));
+
+        channel.readOutbound();
+        MqttPublishMessage retained = channel.readOutbound();
+        assertThat(store.isAwaitingPubRec("subscriber", retained.variableHeader().packetId())).isTrue();
         ReferenceCountUtil.release(retained);
     }
 

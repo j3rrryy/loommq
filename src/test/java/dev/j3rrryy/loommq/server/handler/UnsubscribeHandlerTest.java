@@ -30,7 +30,7 @@ class UnsubscribeHandlerTest {
     void setUp() {
         registry = new SimpleMeterRegistry();
         subscriptions = new SubscriptionRegistry(registry);
-        session = new Session("subscriber", 0, 10, registry);
+        session = new Session("subscriber", 0, 10);
         channel = new EmbeddedChannel(new UnsubscribeHandler(subscriptions));
         channel.attr(AuthenticationHandler.USER_KEY).set(new User("user", "hash",
                 List.of(new Permission(Permission.Action.ALL, "#"))));

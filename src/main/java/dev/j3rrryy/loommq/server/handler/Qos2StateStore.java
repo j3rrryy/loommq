@@ -35,6 +35,15 @@ public final class Qos2StateStore {
         removeIncoming(clientId, packetId);
     }
 
+    public void clearIncoming(String clientId) {
+        Set<Integer> ids = incoming.get(clientId);
+        if (ids != null) {
+            for (int packetId : ids) {
+                completeIncoming(clientId, packetId);
+            }
+        }
+    }
+
     public void trackOutbound(String clientId, int packetId, Qos2Record.OutboundMessage message) {
         append(clientId, packetId, Qos2Record.Phase.OUTBOUND_AWAITING_PUBREC, message);
         putOutbound(clientId, new PendingOutbound(packetId, Qos2Record.Phase.OUTBOUND_AWAITING_PUBREC,

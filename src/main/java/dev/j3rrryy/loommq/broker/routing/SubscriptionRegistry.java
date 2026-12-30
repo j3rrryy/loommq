@@ -1,7 +1,6 @@
 package dev.j3rrryy.loommq.broker.routing;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -18,6 +17,8 @@ import io.netty.channel.Channel;
 
 public final class SubscriptionRegistry {
 
+    private static final char KEY_SEPARATOR = '\u0000';
+
     private final ConcurrentHashMap<String, Set<Subscription>> regularSubs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Set<Subscription>> sharedSubs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Channel, Set<Subscription>> byChannel = new ConcurrentHashMap<>();
@@ -33,23 +34,19 @@ public final class SubscriptionRegistry {
     }
 
     private static String shareKey(String group, String filter) {
-        return group + '\u0000' + filter;
+        return group + KEY_SEPARATOR + filter;
     }
 
     private static String filterFromKey(String key) {
-        int idx = key.indexOf('\u0000');
-        return idx < 0 ? key : key.substring(idx + 1);
+        return key.substring(key.indexOf(KEY_SEPARATOR) + 1);
     }
 
     public void subscribe(Channel channel, String filter, int qos, String shareGroup) {
         removeSubscription(channel, filter);
         Subscription sub = new Subscription(channel, filter, qos, shareGroup);
-        if (shareGroup == null) {
-            regularSubs.computeIfAbsent(filter, _ -> ConcurrentHashMap.newKeySet()).add(sub);
-        } else {
-            String key = shareKey(shareGroup, filter);
-            sharedSubs.computeIfAbsent(key, _ -> ConcurrentHashMap.newKeySet()).add(sub);
-        }
+        ConcurrentHashMap<String, Set<Subscription>> index = shareGroup == null ? regularSubs : sharedSubs;
+        String key = shareGroup == null ? filter : shareKey(shareGroup, filter);
+        index.computeIfAbsent(key, _ -> ConcurrentHashMap.newKeySet()).add(sub);
         byChannel.computeIfAbsent(channel, _ -> ConcurrentHashMap.newKeySet()).add(sub);
     }
 
@@ -63,11 +60,11 @@ public final class SubscriptionRegistry {
             return;
         }
         for (Subscription sub : subs) {
-            if (sub.shareGroup() == null) {
-                removeFromIndex(regularSubs, sub.filter(), sub);
-            } else {
-                removeFromIndex(sharedSubs, shareKey(sub.shareGroup(), sub.filter()), sub);
-            }
+            ConcurrentHashMap<String, Set<Subscription>> index = sub.shareGroup() == null
+                    ? regularSubs
+                    : sharedSubs;
+            String key = sub.shareGroup() == null ? sub.filter() : shareKey(sub.shareGroup(), sub.filter());
+            removeFromIndex(index, key, sub);
         }
     }
 
@@ -75,52 +72,38 @@ public final class SubscriptionRegistry {
         List<Delivery> result = new ArrayList<>();
 
         for (Map.Entry<String, Set<Subscription>> entry : regularSubs.entrySet()) {
-            if (!TopicMatcher.matches(entry.getKey(), topic)) {
-                continue;
-            }
-            for (Subscription sub : entry.getValue()) {
-                result.add(new Delivery(sub.channel(), effectiveQos(publishQos, sub.qos())));
+            if (TopicMatcher.matches(entry.getKey(), topic)) {
+                for (Subscription sub : entry.getValue()) {
+                    result.add(new Delivery(sub.channel(), effectiveQos(publishQos, sub.qos())));
+                }
             }
         }
 
-        Map<String, List<Subscription>> grouped = new HashMap<>();
         for (Map.Entry<String, Set<Subscription>> entry : sharedSubs.entrySet()) {
-            String key = entry.getKey();
-            String fullFilter = filterFromKey(key);
-            String actualFilter = TopicFilterValidator.actualFilter(fullFilter);
-            if (actualFilter == null || !TopicMatcher.matches(actualFilter, topic)) {
+            String filter = TopicFilterValidator.actualFilter(filterFromKey(entry.getKey()));
+            if (filter == null || !TopicMatcher.matches(filter, topic)) {
                 continue;
             }
-            grouped.computeIfAbsent(key, _ -> new ArrayList<>()).addAll(entry.getValue());
-        }
-
-        for (Map.Entry<String, List<Subscription>> entry : grouped.entrySet()) {
-            List<Subscription> candidates = entry.getValue();
-            if (candidates.isEmpty()) {
-                continue;
-            }
+            List<Subscription> members = List.copyOf(entry.getValue());
             AtomicInteger cursor = sharedCursors.computeIfAbsent(entry.getKey(), _ -> new AtomicInteger());
-            int idx = Math.floorMod(cursor.getAndIncrement(), candidates.size());
-            Subscription chosen = candidates.get(idx);
+            Subscription chosen = members.get(Math.floorMod(cursor.getAndIncrement(), members.size()));
             result.add(new Delivery(chosen.channel(), effectiveQos(publishQos, chosen.qos())));
         }
 
         return result;
     }
 
-    public java.util.List<RetainedDelivery> findRetained(String filter) {
+    public List<RetainedDelivery> findRetained(String filter) {
         long now = System.currentTimeMillis();
-        java.util.List<RetainedDelivery> result = new java.util.ArrayList<>();
-        for (java.util.Map.Entry<String, RetainedMessage> entry : retained.entrySet()) {
+        List<RetainedDelivery> result = new ArrayList<>();
+        for (Map.Entry<String, RetainedMessage> entry : retained.entrySet()) {
             RetainedMessage msg = entry.getValue();
             if (msg.expiresAt() > 0 && msg.expiresAt() < now) {
                 retained.computeIfPresent(entry.getKey(), (_, v) -> {
                     v.release();
                     return null;
                 });
-                continue;
-            }
-            if (TopicMatcher.matches(filter, entry.getKey())) {
+            } else if (TopicMatcher.matches(filter, entry.getKey())) {
                 result.add(new RetainedDelivery(entry.getKey(), msg.retain()));
             }
         }
@@ -150,24 +133,19 @@ public final class SubscriptionRegistry {
     }
 
     private void removeSubscription(Channel channel, String filter) {
-        Set<Subscription> channelSubs = byChannel.get(channel);
-        if (channelSubs != null) {
-            channelSubs.removeIf(s -> s.filter().equals(filter));
-            if (channelSubs.isEmpty()) {
-                byChannel.remove(channel);
-            }
-        }
-        removeFromIndex(regularSubs, filter, channel);
-        sharedSubs.entrySet().removeIf(e -> {
-            if (filterFromKey(e.getKey()).equals(filter)) {
-                e.getValue().removeIf(s -> s.channel().equals(channel));
-                return e.getValue().isEmpty();
-            }
-            return false;
+        byChannel.computeIfPresent(channel, (_, subs) -> {
+            subs.removeIf(s -> s.filter().equals(filter));
+            return subs.isEmpty() ? null : subs;
         });
+        removeFromIndex(regularSubs, filter, channel);
+        String shareGroup = TopicFilterValidator.shareGroup(filter);
+        if (shareGroup != null) {
+            removeFromIndex(sharedSubs, shareKey(shareGroup, filter), channel);
+        }
     }
 
-    private void removeFromIndex(ConcurrentHashMap<String, Set<Subscription>> index, String key, Subscription sub) {
+    private void removeFromIndex(ConcurrentHashMap<String, Set<Subscription>> index, String key,
+                                 Subscription sub) {
         index.computeIfPresent(key, (_, set) -> {
             set.remove(sub);
             return set.isEmpty() ? null : set;

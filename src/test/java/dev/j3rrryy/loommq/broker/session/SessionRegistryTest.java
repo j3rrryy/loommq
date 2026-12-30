@@ -18,7 +18,7 @@ class SessionRegistryTest {
     void storesAndRemovesSessions() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         SessionRegistry sessions = new SessionRegistry(registry);
-        Session session = new Session("client", 0, 10, registry);
+        Session session = new Session("client", 0, 10);
 
         sessions.put(session);
         assertThat(sessions.get("client")).isSameAs(session);
@@ -32,8 +32,8 @@ class SessionRegistryTest {
     void removesOnlyMatchingSession() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         SessionRegistry sessions = new SessionRegistry(registry);
-        Session session = new Session("client", 0, 10, registry);
-        Session other = new Session("client", 0, 10, registry);
+        Session session = new Session("client", 0, 10);
+        Session other = new Session("client", 0, 10);
         sessions.put(session);
 
         sessions.remove("client", other);
@@ -48,18 +48,56 @@ class SessionRegistryTest {
     void releasesPendingMessagesOnRemove() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         SessionRegistry sessions = new SessionRegistry(registry);
-        Session session = new Session("client", 0, 10, registry);
+        Session session = new Session("client", 0, 1);
+        MqttPublishMessage sent = MqttMessageBuilders.publish()
+                .topicName("test/topic")
+                .qos(MqttQoS.AT_LEAST_ONCE)
+                .payload(Unpooled.copiedBuffer("sent", StandardCharsets.UTF_8))
+                .build();
         MqttPublishMessage pending = MqttMessageBuilders.publish()
                 .topicName("test/topic")
-                .qos(MqttQoS.AT_MOST_ONCE)
-                .payload(Unpooled.copiedBuffer("payload", StandardCharsets.UTF_8))
+                .qos(MqttQoS.AT_LEAST_ONCE)
+                .payload(Unpooled.copiedBuffer("pending", StandardCharsets.UTF_8))
                 .build();
-        session.pendingMessages().add(pending);
+        assertThat(session.admit(sent)).isEqualTo(Session.Admission.SENT);
+        assertThat(session.admit(pending)).isEqualTo(Session.Admission.QUEUED);
         sessions.put(session);
 
         sessions.remove("client");
 
         assertThat(pending.refCnt()).isZero();
+        assertThat(sent.refCnt()).isEqualTo(1);
+        sent.release();
+        registry.close();
+    }
+
+    @Test
+    void exposesTotalQueuedMessagesAcrossSessions() {
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+        SessionRegistry sessions = new SessionRegistry(registry);
+        Session sender = new Session("sender", 0, 1);
+        Session receiver = new Session("receiver", 0, 1);
+        sender.acquireInFlightSlot();
+        MqttPublishMessage queued = MqttMessageBuilders.publish()
+                .topicName("test/topic")
+                .qos(MqttQoS.AT_LEAST_ONCE)
+                .payload(Unpooled.copiedBuffer("queued", StandardCharsets.UTF_8))
+                .build();
+        sessions.put(sender);
+        sessions.put(receiver);
+        Gauge gauge = registry.find("loommq.queue.size").gauge();
+        assert gauge != null;
+        assertThat(gauge.value()).isZero();
+        assertThat(gauge.getId().getTags()).isEmpty();
+
+        sender.admit(queued);
+
+        assertThat(gauge.value()).isEqualTo(1.0);
+
+        sessions.remove("sender");
+
+        assertThat(gauge.value()).isZero();
+        assertThat(queued.refCnt()).isZero();
         registry.close();
     }
 
@@ -69,7 +107,7 @@ class SessionRegistryTest {
         SessionRegistry sessions = new SessionRegistry(registry);
 
         assertThat(registry.find("loommq.sessions.active").gauge()).isNotNull();
-        sessions.put(new Session("client", 0, 10, registry));
+        sessions.put(new Session("client", 0, 10));
         Gauge gauge = registry.find("loommq.sessions.active").gauge();
         assert gauge != null;
         assertThat(gauge.value()).isEqualTo(1.0);

@@ -3,6 +3,7 @@ package dev.j3rrryy.loommq.server.handler;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -18,12 +19,18 @@ import dev.j3rrryy.loommq.support.InMemoryWal;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.mqtt.MqttFixedHeader;
 import io.netty.handler.codec.mqtt.MqttMessage;
+import io.netty.handler.codec.mqtt.MqttMessageBuilders;
 import io.netty.handler.codec.mqtt.MqttMessageType;
 import io.netty.handler.codec.mqtt.MqttPublishMessage;
 import io.netty.handler.codec.mqtt.MqttQoS;
+import io.netty.handler.codec.mqtt.MqttReasonCodeAndPropertiesVariableHeader;
+import io.netty.handler.codec.mqtt.MqttReasonCodes;
+import io.netty.handler.codec.mqtt.MqttVersion;
 import io.netty.handler.timeout.IdleStateEvent;
 import io.netty.util.ReferenceCountUtil;
 import org.junit.jupiter.api.AfterEach;
@@ -35,9 +42,9 @@ class MqttConnectionHandlerTest {
     private SimpleMeterRegistry registry;
     private InMemoryWal wal;
     private Qos2StateStore store;
-    private Qos2Handler qos2Handler;
     private SubscriptionRegistry subscriptions;
     private SessionRegistry sessions;
+    private Session session;
     private AtomicInteger activeConnections;
     private EmbeddedChannel channel;
 
@@ -46,16 +53,16 @@ class MqttConnectionHandlerTest {
         registry = new SimpleMeterRegistry();
         wal = new InMemoryWal();
         store = new Qos2StateStore(wal);
-        qos2Handler = new Qos2Handler(store);
         subscriptions = new SubscriptionRegistry(registry);
         sessions = new SessionRegistry(registry);
         activeConnections = new AtomicInteger();
-        Session session = new Session("client", 0, 10, registry);
+        session = new Session("client", 0, 10);
         sessions.put(session);
         User user = new User("user", "hash", List.of(new Permission(Permission.Action.ALL, "#")));
         channel = newChannel();
         channel.attr(AuthenticationHandler.USER_KEY).set(user);
         channel.attr(AuthenticationHandler.SESSION_KEY).set(session);
+        session.attach(channel);
     }
 
     @AfterEach
@@ -137,7 +144,7 @@ class MqttConnectionHandlerTest {
 
     @Test
     void tracksQos2WillOutboundState() {
-        Session subscriberSession = new Session("subscriber", 0, 10, registry);
+        Session subscriberSession = new Session("subscriber", 0, 10);
         EmbeddedChannel subscriber = new EmbeddedChannel();
         subscriber.attr(AuthenticationHandler.SESSION_KEY).set(subscriberSession);
         subscriptions.subscribe(subscriber, "will/#", 2, null);
@@ -150,7 +157,7 @@ class MqttConnectionHandlerTest {
         int packetId = published.variableHeader().packetId();
         assertThat(published.fixedHeader().qosLevel()).isEqualTo(MqttQoS.EXACTLY_ONCE);
         assertThat(store.isAwaitingPubRec("subscriber", packetId)).isTrue();
-        assertThat(subscriberSession.inFlightCount().get()).isEqualTo(1);
+        assertThat(subscriberSession.inFlightCount()).isEqualTo(1);
         ReferenceCountUtil.release(published);
         subscriber.finishAndReleaseAll();
     }
@@ -163,10 +170,66 @@ class MqttConnectionHandlerTest {
     }
 
     @Test
+    void clearsInboundQos2StateOnDisconnect() {
+        store.registerIncoming("client", 5);
+
+        var _ = channel.close();
+
+        assertThat(store.isIncomingPending("client", 5)).isFalse();
+    }
+
+    @Test
+    void takenOverConnectionLeavesSessionAndInboundStateAlone() {
+        store.registerIncoming("client", 5);
+        EmbeddedChannel replacement = newChannel();
+        replacement.attr(AuthenticationHandler.USER_KEY).set(channel.attr(AuthenticationHandler.USER_KEY).get());
+        replacement.attr(AuthenticationHandler.SESSION_KEY).set(session);
+        session.attach(replacement);
+        channel.attr(AuthenticationHandler.SESSION_KEY).getAndSet(null);
+
+        var _ = channel.close();
+
+        assertThat(sessions.get("client")).isSameAs(session);
+        assertThat(store.isIncomingPending("client", 5)).isTrue();
+    }
+
+    @Test
+    void closesConnectionOnRepeatedConnect() {
+        channel.writeInbound(MqttMessageBuilders.connect()
+                .protocolVersion(MqttVersion.MQTT_5)
+                .clientId("client")
+                .cleanSession(true)
+                .build());
+
+        MqttMessage disconnect = channel.readOutbound();
+        assertThat(disconnect.fixedHeader().messageType()).isEqualTo(MqttMessageType.DISCONNECT);
+        assertThat(((MqttReasonCodeAndPropertiesVariableHeader) disconnect.variableHeader()).reasonCode())
+                .isEqualTo(MqttReasonCodes.Disconnect.PROTOCOL_ERROR.byteValue());
+        assertThat(channel.isOpen()).isFalse();
+    }
+
+    @Test
+    void forwardsNonIdleUserEvents() {
+        Object event = new Object();
+        List<Object> received = new ArrayList<>();
+        channel.pipeline().addLast(new ChannelInboundHandlerAdapter() {
+            @Override
+            public void userEventTriggered(ChannelHandlerContext ctx, Object evt) {
+                received.add(evt);
+            }
+        });
+
+        channel.pipeline().fireUserEventTriggered(event);
+
+        assertThat(received).containsExactly(event);
+    }
+
+    @Test
     void keepsSessionWithPositiveExpiryOnDisconnect() {
-        Session persistent = new Session("client", 60, 10, registry);
+        Session persistent = new Session("client", 60, 10);
         sessions.put(persistent);
         channel.attr(AuthenticationHandler.SESSION_KEY).set(persistent);
+        persistent.attach(channel);
 
         var _ = channel.close();
 
@@ -209,8 +272,8 @@ class MqttConnectionHandlerTest {
     }
 
     private EmbeddedChannel newChannel() {
-        return new EmbeddedChannel(new MqttConnectionHandler(subscriptions, wal, sessions, registry,
-                activeConnections, qos2Handler));
+        return new EmbeddedChannel(new MqttConnectionHandler(subscriptions, wal, sessions, store,
+                new MessageDelivery(store, registry), registry, activeConnections));
     }
 
 }

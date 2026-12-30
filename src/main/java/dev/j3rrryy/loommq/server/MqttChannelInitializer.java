@@ -8,6 +8,7 @@ import dev.j3rrryy.loommq.auth.ConnectionRateLimiter;
 import dev.j3rrryy.loommq.auth.UserStore;
 import dev.j3rrryy.loommq.broker.routing.SubscriptionRegistry;
 import dev.j3rrryy.loommq.broker.session.SessionRegistry;
+import dev.j3rrryy.loommq.server.handler.MessageDelivery;
 import dev.j3rrryy.loommq.server.handler.MqttConnectionHandler;
 import dev.j3rrryy.loommq.server.handler.PublishHandler;
 import dev.j3rrryy.loommq.server.handler.Qos2Handler;
@@ -39,6 +40,7 @@ public final class MqttChannelInitializer extends ChannelInitializer<SocketChann
     private final MeterRegistry meterRegistry;
     private final AtomicInteger activeConnections;
     private final Qos2StateStore qos2StateStore;
+    private final MessageDelivery delivery;
 
     @Override
     protected void initChannel(SocketChannel ch) {
@@ -50,11 +52,11 @@ public final class MqttChannelInitializer extends ChannelInitializer<SocketChann
         pipeline.addLast("authentication", new AuthenticationHandler(userStore, rateLimiter, sessionRegistry,
                 registry, meterRegistry, qos2Handler));
         pipeline.addLast("qos2Handler", qos2Handler);
-        pipeline.addLast("publishHandler", new PublishHandler(registry, qos2Handler, wal, meterRegistry));
-        pipeline.addLast("subscribeHandler", new SubscribeHandler(registry, wal));
+        pipeline.addLast("publishHandler", new PublishHandler(registry, qos2StateStore, wal, delivery, meterRegistry));
+        pipeline.addLast("subscribeHandler", new SubscribeHandler(registry, wal, delivery));
         pipeline.addLast("unsubscribeHandler", new UnsubscribeHandler(registry));
-        pipeline.addLast("mqttHandler", new MqttConnectionHandler(registry, wal, sessionRegistry, meterRegistry,
-                activeConnections, qos2Handler));
+        pipeline.addLast("mqttHandler", new MqttConnectionHandler(registry, wal, sessionRegistry, qos2StateStore,
+                delivery, meterRegistry, activeConnections));
     }
 
 }

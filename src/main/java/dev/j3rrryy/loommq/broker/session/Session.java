@@ -1,34 +1,35 @@
 package dev.j3rrryy.loommq.broker.session;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
-import io.micrometer.core.instrument.Gauge;
-import io.micrometer.core.instrument.MeterRegistry;
+import io.netty.channel.Channel;
 import io.netty.handler.codec.mqtt.MqttPublishMessage;
 
 public final class Session {
 
     public static final int MAX_PENDING_MESSAGES = 10_000;
+
     private static final int DEFAULT_RECEIVE_MAXIMUM = 65535;
 
     private final String clientId;
     private final int sessionExpiryInterval;
     private final ConcurrentHashMap<String, Integer> subscriptions = new ConcurrentHashMap<>();
-    private final AtomicInteger inFlightCount = new AtomicInteger(0);
     private final Queue<MqttPublishMessage> pendingMessages = new ConcurrentLinkedQueue<>();
-    private final Gauge queueSizeGauge;
-    private int receiveMaximum;
+    private final AtomicReference<Channel> channel = new AtomicReference<>();
+    private final AtomicInteger inFlightCount = new AtomicInteger();
+    private final Object deliveryLock = new Object();
+    private volatile int receiveMaximum;
 
-    public Session(String clientId, int sessionExpiryInterval, int receiveMaximum, MeterRegistry registry) {
+    public Session(String clientId, int sessionExpiryInterval, int receiveMaximum) {
         this.clientId = clientId;
         this.sessionExpiryInterval = sessionExpiryInterval;
         this.receiveMaximum = normalizeReceiveMaximum(receiveMaximum);
-        this.queueSizeGauge = Gauge.builder("loommq.queue.size", pendingMessages, Queue::size)
-                .tag("client", clientId)
-                .register(registry);
     }
 
     private static int normalizeReceiveMaximum(int receiveMaximum) {
@@ -59,10 +60,65 @@ public final class Session {
         return receiveMaximum;
     }
 
+    public int inFlightCount() {
+        return inFlightCount.get();
+    }
+
+    public int pendingCount() {
+        return pendingMessages.size();
+    }
+
+    public Channel channel() {
+        return channel.get();
+    }
+
+    public Channel attach(Channel channel) {
+        return this.channel.getAndSet(channel);
+    }
+
+    public boolean detach(Channel channel) {
+        return this.channel.compareAndSet(channel, null);
+    }
+
+    public void acquireInFlightSlot() {
+        inFlightCount.incrementAndGet();
+    }
+
+    public Admission admit(MqttPublishMessage message) {
+        synchronized (deliveryLock) {
+            if (inFlightCount.get() < receiveMaximum) {
+                inFlightCount.incrementAndGet();
+                return Admission.SENT;
+            }
+            if (pendingMessages.size() >= MAX_PENDING_MESSAGES) {
+                return Admission.DROPPED;
+            }
+            boolean first = pendingMessages.isEmpty();
+            pendingMessages.add(message);
+            return first ? Admission.QUEUED : Admission.QUEUED_AGAIN;
+        }
+    }
+
+    public List<MqttPublishMessage> releaseInFlightSlot() {
+        synchronized (deliveryLock) {
+            if (inFlightCount.get() > 0) {
+                inFlightCount.decrementAndGet();
+            }
+            List<MqttPublishMessage> ready = new ArrayList<>();
+            while (inFlightCount.get() < receiveMaximum && !pendingMessages.isEmpty()) {
+                ready.add(pendingMessages.poll());
+                inFlightCount.incrementAndGet();
+            }
+            return ready;
+        }
+    }
+
     public void resetForReconnect(int newReceiveMaximum) {
-        clearPending();
-        inFlightCount.set(0);
-        this.receiveMaximum = normalizeReceiveMaximum(newReceiveMaximum);
+        synchronized (deliveryLock) {
+            clearPending();
+            inFlightCount.set(0);
+            this.receiveMaximum = normalizeReceiveMaximum(newReceiveMaximum);
+        }
     }
 
     public void clearPending() {
@@ -72,16 +128,12 @@ public final class Session {
         }
     }
 
-    public void removeMetrics(MeterRegistry registry) {
-        registry.remove(queueSizeGauge);
-    }
+    public enum Admission {
+        SENT,
+        QUEUED,
+        QUEUED_AGAIN,
+        DROPPED
 
-    public AtomicInteger inFlightCount() {
-        return inFlightCount;
-    }
-
-    public Queue<MqttPublishMessage> pendingMessages() {
-        return pendingMessages;
     }
 
 }

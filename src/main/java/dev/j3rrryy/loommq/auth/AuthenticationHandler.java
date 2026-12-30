@@ -1,6 +1,9 @@
 package dev.j3rrryy.loommq.auth;
 
 import java.nio.charset.StandardCharsets;
+import java.util.UUID;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 
 import dev.j3rrryy.loommq.broker.routing.SubscriptionRegistry;
 import dev.j3rrryy.loommq.broker.session.Session;
@@ -12,6 +15,8 @@ import dev.j3rrryy.loommq.server.handler.Qos2Handler;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.codec.mqtt.MqttConnectMessage;
@@ -20,6 +25,7 @@ import io.netty.handler.codec.mqtt.MqttMessage;
 import io.netty.handler.codec.mqtt.MqttMessageBuilders;
 import io.netty.handler.codec.mqtt.MqttMessageType;
 import io.netty.handler.codec.mqtt.MqttProperties;
+import io.netty.handler.codec.mqtt.MqttReasonCodes;
 import io.netty.handler.codec.mqtt.MqttVersion;
 import io.netty.util.AttributeKey;
 import lombok.extern.slf4j.Slf4j;
@@ -34,119 +40,122 @@ public final class AuthenticationHandler extends SimpleChannelInboundHandler<Mqt
     private final ConnectionRateLimiter rateLimiter;
     private final SessionRegistry sessionRegistry;
     private final SubscriptionRegistry subscriptionRegistry;
-    private final MeterRegistry meterRegistry;
     private final Qos2Handler qos2Handler;
+    private final Executor authExecutor;
     private final Counter rateLimitedCounter;
 
     public AuthenticationHandler(UserStore userStore, ConnectionRateLimiter rateLimiter,
                                  SessionRegistry sessionRegistry, SubscriptionRegistry subscriptionRegistry,
                                  MeterRegistry meterRegistry, Qos2Handler qos2Handler) {
+        this(userStore, rateLimiter, sessionRegistry, subscriptionRegistry, meterRegistry, qos2Handler,
+                Executors.newVirtualThreadPerTaskExecutor());
+    }
+
+    public AuthenticationHandler(UserStore userStore, ConnectionRateLimiter rateLimiter,
+                                 SessionRegistry sessionRegistry, SubscriptionRegistry subscriptionRegistry,
+                                 MeterRegistry meterRegistry, Qos2Handler qos2Handler, Executor authExecutor) {
         this.userStore = userStore;
         this.rateLimiter = rateLimiter;
         this.sessionRegistry = sessionRegistry;
         this.subscriptionRegistry = subscriptionRegistry;
-        this.meterRegistry = meterRegistry;
         this.qos2Handler = qos2Handler;
+        this.authExecutor = authExecutor;
         this.rateLimitedCounter = Counter.builder("loommq.auth.rate_limited").register(meterRegistry);
     }
 
-    private static String getIp(ChannelHandlerContext ctx) {
-        if (ctx.channel().remoteAddress() instanceof java.net.InetSocketAddress inet) {
-            return inet.getAddress().getHostAddress();
+    private static int intProperty(MqttProperties properties, int propertyId) {
+        if (properties == null) {
+            return 0;
         }
-        return "unknown";
+        MqttProperties.IntegerProperty property =
+                (MqttProperties.IntegerProperty) properties.getProperty(propertyId);
+        return property == null ? 0 : property.value();
+    }
+
+    private static void storeWill(ChannelHandlerContext ctx, MqttConnectMessage connect) {
+        if (!connect.variableHeader().isWillFlag()) {
+            return;
+        }
+        ctx.channel().attr(WillMessage.WILL_KEY).set(new WillMessage(
+                connect.payload().willTopic(),
+                Unpooled.wrappedBuffer(connect.payload().willMessageInBytes()),
+                connect.variableHeader().willQos(),
+                connect.variableHeader().isWillRetain()
+        ));
     }
 
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, MqttMessage msg) {
         if (msg.fixedHeader().messageType() != MqttMessageType.CONNECT) {
-            ctx.fireChannelRead(msg);
+            log.warn("Closing connection from {} that sent {} before CONNECT",
+                    NetworkUtils.remoteAddress(ctx.channel()), msg.fixedHeader().messageType());
+            var _ = ctx.close();
             return;
         }
 
-        String ip = getIp(ctx);
+        MqttConnectMessage connect = (MqttConnectMessage) msg;
+        String ip = NetworkUtils.ip(ctx.channel());
         if (!rateLimiter.isAllowed(ip)) {
             rateLimitedCounter.increment();
             reject(ctx, MqttConnectReturnCode.CONNECTION_REFUSED_SERVER_BUSY);
             return;
         }
 
-        MqttConnectMessage connect = (MqttConnectMessage) msg;
         if (connect.variableHeader().version() != MqttVersion.MQTT_5.protocolLevel()) {
             reject(ctx, MqttConnectReturnCode.CONNECTION_REFUSED_UNACCEPTABLE_PROTOCOL_VERSION);
             return;
         }
 
         String clientId = connect.payload().clientIdentifier();
-        boolean generatedClientId = false;
-
         if (clientId == null || clientId.isBlank()) {
             if (!connect.variableHeader().isCleanSession()) {
                 reject(ctx, MqttConnectReturnCode.CONNECTION_REFUSED_CLIENT_IDENTIFIER_NOT_VALID);
                 return;
             }
-            clientId = "auto-" + java.util.UUID.randomUUID();
-            generatedClientId = true;
+            clientId = "auto-" + UUID.randomUUID();
         }
 
-        String username = connect.payload().userName();
         byte[] passwordBytes = connect.payload().passwordInBytes();
         String password = passwordBytes == null ? null : new String(passwordBytes, StandardCharsets.UTF_8);
-        final String finalClientId = clientId;
-        final boolean isGenerated = generatedClientId;
-
-        userStore.authenticate(username, password).ifPresentOrElse(
-                user -> {
-                    rateLimiter.recordSuccess(ip);
-                    onAuthenticated(ctx, user, connect, finalClientId, isGenerated);
-                },
-                () -> {
-                    rateLimiter.recordFailure(ip);
-                    reject(ctx, MqttConnectReturnCode.CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD);
-                }
-        );
+        authenticate(ctx, connect, clientId, connect.payload().userName(), password, ip);
     }
 
-    private void onAuthenticated(ChannelHandlerContext ctx, User user, MqttConnectMessage connect,
-                                 String clientId, boolean generatedClientId) {
-        ctx.channel().attr(USER_KEY).set(user);
+    @SuppressWarnings("resource")
+    private void authenticate(ChannelHandlerContext ctx, MqttConnectMessage connect, String clientId,
+                              String username, String password, String ip) {
+        authExecutor.execute(() -> {
+            User user = userStore.authenticate(username, password).orElse(null);
+            ctx.channel().eventLoop().execute(() -> onAuthenticated(ctx, connect, clientId, ip, user));
+        });
+    }
+
+    private void onAuthenticated(ChannelHandlerContext ctx, MqttConnectMessage connect, String clientId,
+                                 String ip, User user) {
+        if (user == null) {
+            rateLimiter.recordFailure(ip);
+            reject(ctx, MqttConnectReturnCode.CONNECTION_REFUSED_BAD_USER_NAME_OR_PASSWORD);
+            return;
+        }
+        rateLimiter.recordSuccess(ip);
+        if (!ctx.channel().isOpen()) {
+            return;
+        }
+
+        Session existing = sessionRegistry.get(clientId);
         boolean cleanStart = connect.variableHeader().isCleanSession();
-        int sessionExpiry = getSessionExpiry(connect);
-        int receiveMaximum = getReceiveMaximum(connect);
+        boolean sessionPresent = !cleanStart && existing != null;
+        Session session = sessionPresent
+                ? resumeSession(ctx, connect, existing)
+                : startSession(ctx, connect, clientId);
 
-        Session session = cleanStart ? null : sessionRegistry.get(clientId);
-        boolean sessionPresent = session != null;
-
-        if (sessionPresent) {
-            session.resetForReconnect(receiveMaximum);
-            for (var entry : session.subscriptions().entrySet()) {
-                subscriptionRegistry.subscribe(ctx.channel(), entry.getKey(), entry.getValue(),
-                        TopicFilterValidator.shareGroup(entry.getKey()));
-            }
-        } else {
-            if (cleanStart) {
-                sessionRegistry.remove(clientId);
-                qos2Handler.clear(clientId);
-            }
-            session = new Session(clientId, sessionExpiry, receiveMaximum, meterRegistry);
-            sessionRegistry.put(session);
-        }
-
+        ctx.channel().attr(USER_KEY).set(user);
         ctx.channel().attr(SESSION_KEY).set(session);
-        if (connect.variableHeader().isWillFlag()) {
-            WillMessage will = new WillMessage(
-                    connect.payload().willTopic(),
-                    Unpooled.wrappedBuffer(connect.payload().willMessageInBytes()),
-                    connect.variableHeader().willQos(),
-                    connect.variableHeader().isWillRetain()
-            );
-            ctx.channel().attr(WillMessage.WILL_KEY).set(will);
-        }
+        storeWill(ctx, connect);
         log.info("Authenticated user={} clientId={} from {}", user.username(),
                 clientId, NetworkUtils.remoteAddress(ctx.channel()));
 
         MqttProperties connAckProps = MqttProperties.NO_PROPERTIES;
-        if (generatedClientId) {
+        if (!clientId.equals(connect.payload().clientIdentifier())) {
             connAckProps = new MqttProperties();
             connAckProps.add(new MqttProperties.StringProperty(MqttProperties.ASSIGNED_CLIENT_IDENTIFIER, clientId));
         }
@@ -162,28 +171,44 @@ public final class AuthenticationHandler extends SimpleChannelInboundHandler<Mqt
         ctx.pipeline().remove(this);
     }
 
-    private int getSessionExpiry(MqttConnectMessage connect) {
-        MqttProperties properties = connect.variableHeader().properties();
-        if (properties != null) {
-            MqttProperties.IntegerProperty prop = (MqttProperties.IntegerProperty)
-                    properties.getProperty(MqttProperties.SESSION_EXPIRY_INTERVAL);
-            if (prop != null) {
-                return prop.value();
-            }
+    private Session resumeSession(ChannelHandlerContext ctx, MqttConnectMessage connect, Session session) {
+        session.resetForReconnect(intProperty(connect.variableHeader().properties(),
+                MqttProperties.RECEIVE_MAXIMUM));
+        for (var entry : session.subscriptions().entrySet()) {
+            subscriptionRegistry.subscribe(ctx.channel(), entry.getKey(), entry.getValue(),
+                    TopicFilterValidator.shareGroup(entry.getKey()));
         }
-        return 0;
+        takeOver(ctx, session.attach(ctx.channel()));
+        return session;
     }
 
-    private int getReceiveMaximum(MqttConnectMessage connect) {
-        MqttProperties properties = connect.variableHeader().properties();
-        if (properties != null) {
-            MqttProperties.IntegerProperty prop = (MqttProperties.IntegerProperty)
-                    properties.getProperty(MqttProperties.RECEIVE_MAXIMUM);
-            if (prop != null) {
-                return prop.value();
-            }
+    private Session startSession(ChannelHandlerContext ctx, MqttConnectMessage connect, String clientId) {
+        Session previous = sessionRegistry.get(clientId);
+        sessionRegistry.remove(clientId);
+        qos2Handler.clear(clientId);
+        Session session = new Session(clientId,
+                intProperty(connect.variableHeader().properties(), MqttProperties.SESSION_EXPIRY_INTERVAL),
+                intProperty(connect.variableHeader().properties(), MqttProperties.RECEIVE_MAXIMUM));
+        takeOver(ctx, previous != null ? previous.channel() : null);
+        session.attach(ctx.channel());
+        sessionRegistry.put(session);
+        return session;
+    }
+
+    private void takeOver(ChannelHandlerContext ctx, Channel previous) {
+        if (previous == null) {
+            return;
         }
-        return 65535;
+        previous.attr(SESSION_KEY).getAndSet(null);
+        WillMessage will = previous.attr(WillMessage.WILL_KEY).getAndSet(null);
+        if (will != null) {
+            will.payload().release();
+        }
+        log.info("Client {} took over an existing connection", NetworkUtils.remoteAddress(ctx.channel()));
+        MqttMessage disconnect = MqttMessageBuilders.disconnect()
+                .reasonCode(MqttReasonCodes.Disconnect.SESSION_TAKEN_OVER.byteValue())
+                .build();
+        var _ = previous.writeAndFlush(disconnect).addListener(ChannelFutureListener.CLOSE);
     }
 
     private void reject(ChannelHandlerContext ctx, MqttConnectReturnCode code) {
@@ -192,9 +217,7 @@ public final class AuthenticationHandler extends SimpleChannelInboundHandler<Mqt
                 .returnCode(code)
                 .sessionPresent(false)
                 .build();
-        var _ = ctx.writeAndFlush(connAck).addListener(_ -> {
-            var _ = ctx.close();
-        });
+        var _ = ctx.writeAndFlush(connAck).addListener(ChannelFutureListener.CLOSE);
     }
 
 }
