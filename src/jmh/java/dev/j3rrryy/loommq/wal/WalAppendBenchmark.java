@@ -24,9 +24,9 @@ import org.openjdk.jmh.annotations.Warmup;
 @State(Scope.Benchmark)
 @BenchmarkMode(Mode.Throughput)
 @OutputTimeUnit(TimeUnit.SECONDS)
-@Warmup(iterations = 5, time = 1)
-@Measurement(iterations = 5, time = 1)
-@Fork(value = 2, jvmArgsAppend = {"-XX:+UseZGC"})
+@Warmup(iterations = 5, time = 100, timeUnit = TimeUnit.MILLISECONDS)
+@Measurement(iterations = 5, time = 100, timeUnit = TimeUnit.MILLISECONDS)
+@Fork(value = 1, jvmArgsAppend = {"-XX:+UseZGC"})
 @Threads(1)
 public class WalAppendBenchmark {
 
@@ -38,7 +38,7 @@ public class WalAppendBenchmark {
     private FileWal wal;
     private byte[] record;
 
-    @Setup(Level.Trial)
+    @Setup(Level.Iteration)
     public void setup() throws IOException {
         BenchmarkSupport.silenceLogging();
         path = BenchmarkSupport.createTempWalPath("loommq-wal-append-");
@@ -47,7 +47,7 @@ public class WalAppendBenchmark {
         record = BenchmarkSupport.buildRecord(payloadSize);
     }
 
-    @TearDown(Level.Trial)
+    @TearDown(Level.Iteration)
     public void tearDown() throws IOException {
         wal.close();
         registry.close();

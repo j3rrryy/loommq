@@ -71,18 +71,6 @@ checkstyle {
     maxWarnings = 0
 }
 
-jmh {
-    if (project.hasProperty("jmhInclude")) {
-        includes = listOf(project.property("jmhInclude").toString())
-    }
-    if (project.hasProperty("jmhSmoke")) {
-        warmupIterations = 1
-        iterations = 1
-        fork = 1
-        timeOnIteration = "500ms"
-    }
-}
-
 tasks.test {
     useJUnitPlatform()
     finalizedBy(tasks.jacocoTestReport)

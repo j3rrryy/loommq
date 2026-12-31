@@ -6,6 +6,7 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.function.Consumer;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
@@ -50,6 +51,32 @@ public final class BenchmarkSupport {
             }
             channel.force(false);
         }
+    }
+
+    public static final class NoopWal implements Wal {
+
+        @Override
+        public void append(byte[] payload) {
+        }
+
+        @Override
+        public byte[] read(long offset) {
+            return null;
+        }
+
+        @Override
+        public long nextOffset() {
+            return 0;
+        }
+
+        @Override
+        public void replay(Consumer<byte[]> consumer) {
+        }
+
+        @Override
+        public void close() {
+        }
+
     }
 
 }
