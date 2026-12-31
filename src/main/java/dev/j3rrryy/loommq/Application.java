@@ -15,6 +15,9 @@ import dev.j3rrryy.loommq.server.MetricsServer;
 import dev.j3rrryy.loommq.server.MqttServer;
 import dev.j3rrryy.loommq.server.handler.MessageDelivery;
 import dev.j3rrryy.loommq.server.handler.Qos2StateStore;
+import dev.j3rrryy.loommq.server.pipeline.DisruptorIngressPipeline;
+import dev.j3rrryy.loommq.server.pipeline.IngressPipeline;
+import dev.j3rrryy.loommq.server.pipeline.IngressProcessor;
 import dev.j3rrryy.loommq.wal.FileWal;
 import dev.j3rrryy.loommq.wal.Wal;
 import io.micrometer.core.instrument.Gauge;
@@ -33,6 +36,7 @@ public final class Application implements AutoCloseable {
     private final MqttServer server;
     private final ConnectionRateLimiter rateLimiter;
     private final Wal wal;
+    private final IngressPipeline ingressPipeline;
     private final MetricsServer metricsServer;
     private final JvmGcMetrics jvmGcMetrics;
     private final Config config;
@@ -61,9 +65,13 @@ public final class Application implements AutoCloseable {
         this.wal = new FileWal(config.walFile(), meterRegistry);
         Qos2StateStore qos2StateStore = new Qos2StateStore(wal);
         MessageDelivery delivery = new MessageDelivery(qos2StateStore, meterRegistry);
+        IngressProcessor ingressProcessor = new IngressProcessor(registry, qos2StateStore, wal, delivery,
+                meterRegistry);
+        this.ingressPipeline = new DisruptorIngressPipeline(ingressProcessor,
+                Math.clamp(Runtime.getRuntime().availableProcessors(), 1, 8));
 
         this.server = new MqttServer(config, userStore, rateLimiter, registry, wal, sessionRegistry,
-                meterRegistry, activeConnections, isReady, qos2StateStore, delivery);
+                meterRegistry, activeConnections, isReady, qos2StateStore, delivery, ingressPipeline);
         this.metricsServer = new MetricsServer(meterRegistry, isReady);
     }
 
@@ -94,6 +102,7 @@ public final class Application implements AutoCloseable {
         if (isClosed.compareAndSet(false, true)) {
             server.stop();
             metricsServer.stop();
+            ingressPipeline.close();
             rateLimiter.close();
             wal.close();
             jvmGcMetrics.close();

@@ -35,6 +35,7 @@ dependencies {
     implementation("org.slf4j:slf4j-api:2.0.20")
     runtimeOnly("ch.qos.logback:logback-classic:1.6.6")
     implementation("info.picocli:picocli:4.7.7")
+    implementation("com.lmax:disruptor:4.0.0")
     implementation("io.micrometer:micrometer-core:1.17.2")
     implementation("io.micrometer:micrometer-registry-prometheus:1.17.2")
     compileOnly("org.projectlombok:lombok:1.18.48")

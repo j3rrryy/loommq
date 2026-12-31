@@ -4,18 +4,17 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import dev.j3rrryy.loommq.auth.AuthenticationHandler;
 import dev.j3rrryy.loommq.auth.User;
-import dev.j3rrryy.loommq.broker.retained.RetainedMessage;
-import dev.j3rrryy.loommq.broker.routing.Delivery;
 import dev.j3rrryy.loommq.broker.routing.SubscriptionRegistry;
 import dev.j3rrryy.loommq.broker.session.Session;
 import dev.j3rrryy.loommq.broker.session.SessionRegistry;
 import dev.j3rrryy.loommq.broker.session.WillMessage;
 import dev.j3rrryy.loommq.broker.topic.TopicValidator;
-import dev.j3rrryy.loommq.broker.wal.WalMessage;
 import dev.j3rrryy.loommq.server.NetworkUtils;
-import dev.j3rrryy.loommq.wal.Wal;
+import dev.j3rrryy.loommq.server.pipeline.IngressEvent;
+import dev.j3rrryy.loommq.server.pipeline.IngressPipeline;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.netty.buffer.ByteBufUtil;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
@@ -35,23 +34,23 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
             new MqttFixedHeader(MqttMessageType.PINGRESP, false, MqttQoS.AT_MOST_ONCE, false, 0));
 
     private final SubscriptionRegistry registry;
-    private final Wal wal;
     private final SessionRegistry sessionRegistry;
-    private final Qos2StateStore qos2Store;
-    private final MessageDelivery delivery;
+    private final IngressPipeline ingressPipeline;
     private final AtomicInteger activeConnections;
     private final Counter connectionsTotal;
+    private final Counter droppedPipelineFullCounter;
 
-    public MqttConnectionHandler(SubscriptionRegistry registry, Wal wal, SessionRegistry sessionRegistry,
-                                 Qos2StateStore qos2Store, MessageDelivery delivery, MeterRegistry meterRegistry,
+    public MqttConnectionHandler(SubscriptionRegistry registry, SessionRegistry sessionRegistry,
+                                 IngressPipeline ingressPipeline, MeterRegistry meterRegistry,
                                  AtomicInteger activeConnections) {
         this.registry = registry;
-        this.wal = wal;
         this.sessionRegistry = sessionRegistry;
-        this.qos2Store = qos2Store;
-        this.delivery = delivery;
+        this.ingressPipeline = ingressPipeline;
         this.activeConnections = activeConnections;
         this.connectionsTotal = Counter.builder("loommq.connections.total").register(meterRegistry);
+        this.droppedPipelineFullCounter = Counter.builder("loommq.messages.dropped")
+                .tag("reason", "pipeline_full")
+                .register(meterRegistry);
     }
 
     @Override
@@ -67,12 +66,17 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
         log.debug("Client disconnected from {}", NetworkUtils.remoteAddress(ctx.channel()));
         WillMessage will = ctx.channel().attr(WillMessage.WILL_KEY).getAndSet(null);
         if (will != null) {
-            publishWill(ctx, will);
+            handleWill(ctx, will);
         }
 
         Session session = ctx.channel().attr(AuthenticationHandler.SESSION_KEY).get();
         if (session != null && session.detach(ctx.channel())) {
-            qos2Store.clearIncoming(session.clientId());
+            boolean accepted = ingressPipeline.submit(IngressEvent.Kind.CLEAN_INCOMING, ctx.channel(),
+                    session.clientId(), null, null, 0, 0, false, 0L, (byte) 0);
+            if (!accepted) {
+                droppedPipelineFullCounter.increment();
+                log.warn("Dropped CLEAN_INCOMING for client '{}': ingress pipeline full", session.clientId());
+            }
             if (session.sessionExpiryInterval() == 0) {
                 sessionRegistry.remove(session.clientId(), session);
             }
@@ -126,7 +130,7 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
         var _ = ctx.close();
     }
 
-    private void publishWill(ChannelHandlerContext ctx, WillMessage will) {
+    private void handleWill(ChannelHandlerContext ctx, WillMessage will) {
         User user = ctx.channel().attr(AuthenticationHandler.USER_KEY).get();
         if (user == null || !TopicValidator.isValid(will.topic()) || !user.canPublish(will.topic())) {
             log.warn("Rejected Will message for topic '{}'", will.topic());
@@ -135,26 +139,15 @@ public final class MqttConnectionHandler extends SimpleChannelInboundHandler<Mqt
         }
 
         log.info("Publishing Will message for topic '{}'", will.topic());
-        try {
-            wal.append(new WalMessage(will.topic(), will.payload()).toBytes());
-            storeRetainedWill(will);
-            for (Delivery target : registry.findTargets(will.topic(), will.qos())) {
-                delivery.deliver(target.channel(), will.topic(), target.qos(), false, will.payload());
-            }
-        } finally {
-            will.payload().release();
-        }
-    }
-
-    private void storeRetainedWill(WillMessage will) {
-        if (!will.retain()) {
-            return;
-        }
-        if (will.payload().readableBytes() == 0) {
-            registry.clearRetained(will.topic());
-        } else {
-            registry.storeRetained(will.topic(),
-                    new RetainedMessage(will.payload().retainedDuplicate(), will.qos(), 0));
+        byte[] payload = ByteBufUtil.getBytes(will.payload());
+        will.payload().release();
+        Session session = ctx.channel().attr(AuthenticationHandler.SESSION_KEY).get();
+        String clientId = session != null ? session.clientId() : ctx.channel().id().asLongText();
+        boolean accepted = ingressPipeline.submit(IngressEvent.Kind.WILL, ctx.channel(), clientId, will.topic(),
+                payload, will.qos(), 0, will.retain(), 0L, (byte) 0);
+        if (!accepted) {
+            droppedPipelineFullCounter.increment();
+            log.warn("Dropped Will for topic '{}': publish pipeline full", will.topic());
         }
     }
 

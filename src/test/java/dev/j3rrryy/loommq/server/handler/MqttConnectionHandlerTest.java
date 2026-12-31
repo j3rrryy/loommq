@@ -15,6 +15,9 @@ import dev.j3rrryy.loommq.broker.routing.SubscriptionRegistry;
 import dev.j3rrryy.loommq.broker.session.Session;
 import dev.j3rrryy.loommq.broker.session.SessionRegistry;
 import dev.j3rrryy.loommq.broker.session.WillMessage;
+import dev.j3rrryy.loommq.server.pipeline.IngressPipeline;
+import dev.j3rrryy.loommq.server.pipeline.IngressProcessor;
+import dev.j3rrryy.loommq.server.pipeline.InlineIngressPipeline;
 import dev.j3rrryy.loommq.support.InMemoryWal;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.netty.buffer.ByteBuf;
@@ -272,8 +275,11 @@ class MqttConnectionHandlerTest {
     }
 
     private EmbeddedChannel newChannel() {
-        return new EmbeddedChannel(new MqttConnectionHandler(subscriptions, wal, sessions, store,
-                new MessageDelivery(store, registry), registry, activeConnections));
+        MessageDelivery delivery = new MessageDelivery(store, registry);
+        IngressProcessor processor = new IngressProcessor(subscriptions, store, wal, delivery, registry);
+        IngressPipeline pipeline = new InlineIngressPipeline(processor);
+        return new EmbeddedChannel(new MqttConnectionHandler(subscriptions, sessions, pipeline,
+                registry, activeConnections));
     }
 
 }

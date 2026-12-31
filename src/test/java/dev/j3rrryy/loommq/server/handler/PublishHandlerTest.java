@@ -11,6 +11,9 @@ import dev.j3rrryy.loommq.auth.User;
 import dev.j3rrryy.loommq.broker.retained.RetainedDelivery;
 import dev.j3rrryy.loommq.broker.routing.SubscriptionRegistry;
 import dev.j3rrryy.loommq.broker.session.Session;
+import dev.j3rrryy.loommq.server.pipeline.IngressPipeline;
+import dev.j3rrryy.loommq.server.pipeline.IngressProcessor;
+import dev.j3rrryy.loommq.server.pipeline.InlineIngressPipeline;
 import dev.j3rrryy.loommq.support.InMemoryWal;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.netty.buffer.ByteBuf;
@@ -103,9 +106,12 @@ class PublishHandlerTest {
         Session publisherSession = new Session("publisher", 0, 10);
         subscriberSession = new Session("subscriber", 0, 10);
         User user = new User("user", "hash", List.of(new Permission(Permission.Action.ALL, "#")));
-        publisher = new EmbeddedChannel(new Qos2Handler(store),
-                new PublishHandler(subscriptions, store, wal, new MessageDelivery(store, registry), registry));
-        subscriber = new EmbeddedChannel(new Qos2Handler(store));
+        MessageDelivery delivery = new MessageDelivery(store, registry);
+        IngressProcessor processor = new IngressProcessor(subscriptions, store, wal, delivery, registry);
+        IngressPipeline pipeline = new InlineIngressPipeline(processor);
+        publisher = new EmbeddedChannel(new Qos2Handler(store, pipeline, registry),
+                new PublishHandler(pipeline, registry));
+        subscriber = new EmbeddedChannel(new Qos2Handler(store, pipeline, registry));
         publisher.attr(AuthenticationHandler.USER_KEY).set(user);
         publisher.attr(AuthenticationHandler.SESSION_KEY).set(publisherSession);
         subscriber.attr(AuthenticationHandler.SESSION_KEY).set(subscriberSession);

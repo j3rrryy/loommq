@@ -11,6 +11,7 @@ import dev.j3rrryy.loommq.broker.session.SessionRegistry;
 import dev.j3rrryy.loommq.config.Config;
 import dev.j3rrryy.loommq.server.handler.MessageDelivery;
 import dev.j3rrryy.loommq.server.handler.Qos2StateStore;
+import dev.j3rrryy.loommq.server.pipeline.IngressPipeline;
 import dev.j3rrryy.loommq.wal.Wal;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.netty.bootstrap.ServerBootstrap;
@@ -45,6 +46,7 @@ public final class MqttServer {
     private final AtomicBoolean isReady;
     private final Qos2StateStore qos2StateStore;
     private final MessageDelivery delivery;
+    private final IngressPipeline ingressPipeline;
 
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
@@ -88,7 +90,7 @@ public final class MqttServer {
                 .childOption(ChannelOption.TCP_NODELAY, true)
                 .childOption(ChannelOption.SO_KEEPALIVE, true)
                 .childHandler(new MqttChannelInitializer(userStore, rateLimiter, registry, sessionRegistry, wal,
-                        meterRegistry, activeConnections, qos2StateStore, delivery));
+                        meterRegistry, activeConnections, qos2StateStore, delivery, ingressPipeline));
 
         serverChannel = bootstrap.bind(config.host(), config.port()).sync().channel();
         isReady.set(true);

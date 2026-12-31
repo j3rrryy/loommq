@@ -24,6 +24,8 @@ import dev.j3rrryy.loommq.server.handler.MessageDelivery;
 import dev.j3rrryy.loommq.server.handler.MqttConnectionHandler;
 import dev.j3rrryy.loommq.server.handler.Qos2Handler;
 import dev.j3rrryy.loommq.server.handler.Qos2StateStore;
+import dev.j3rrryy.loommq.server.pipeline.IngressProcessor;
+import dev.j3rrryy.loommq.server.pipeline.InlineIngressPipeline;
 import dev.j3rrryy.loommq.support.InMemoryWal;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.netty.buffer.ByteBuf;
@@ -109,7 +111,9 @@ class AuthenticationHandlerTest {
         sessions = new SessionRegistry(registry);
         subscriptions = new SubscriptionRegistry(registry);
         qos2Store = new Qos2StateStore(new InMemoryWal());
-        qos2Handler = new Qos2Handler(qos2Store);
+        qos2Handler = new Qos2Handler(qos2Store, new InlineIngressPipeline(
+                new IngressProcessor(subscriptions, qos2Store, wal,
+                        new MessageDelivery(qos2Store, registry), registry)), registry);
         channel = newChannel(Runnable::run);
     }
 
@@ -442,8 +446,10 @@ class AuthenticationHandlerTest {
         EmbeddedChannel created = new EmbeddedChannel(
                 new AuthenticationHandler(userStore, rateLimiter, sessions, subscriptions, registry, qos2Handler,
                         authExecutor),
-                new MqttConnectionHandler(subscriptions, wal, sessions, qos2Store,
-                        new MessageDelivery(qos2Store, registry), registry, activeConnections));
+                new MqttConnectionHandler(subscriptions, sessions,
+                        new InlineIngressPipeline(new IngressProcessor(subscriptions, qos2Store, wal,
+                                new MessageDelivery(qos2Store, registry), registry)),
+                        registry, activeConnections));
         channels.add(created);
         return created;
     }

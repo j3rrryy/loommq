@@ -5,8 +5,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.nio.charset.StandardCharsets;
 
 import dev.j3rrryy.loommq.auth.AuthenticationHandler;
+import dev.j3rrryy.loommq.broker.routing.SubscriptionRegistry;
 import dev.j3rrryy.loommq.broker.session.Session;
 import dev.j3rrryy.loommq.broker.wal.Qos2Record;
+import dev.j3rrryy.loommq.server.pipeline.IngressProcessor;
+import dev.j3rrryy.loommq.server.pipeline.InlineIngressPipeline;
 import dev.j3rrryy.loommq.support.InMemoryWal;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import io.netty.buffer.Unpooled;
@@ -31,6 +34,7 @@ class Qos2HandlerTest {
 
     private SimpleMeterRegistry registry;
     private Qos2StateStore store;
+    private SubscriptionRegistry subscriptions;
     private Qos2Handler handler;
     private Session session;
     private EmbeddedChannel channel;
@@ -74,12 +78,19 @@ class Qos2HandlerTest {
                 new Qos2Record.OutboundMessage("test/topic", "payload".getBytes(StandardCharsets.UTF_8), false));
     }
 
+    private Qos2Handler newHandler(InMemoryWal wal) {
+        MessageDelivery delivery = new MessageDelivery(store, registry);
+        IngressProcessor processor = new IngressProcessor(subscriptions, store, wal, delivery, registry);
+        return new Qos2Handler(store, new InlineIngressPipeline(processor), registry);
+    }
+
     @BeforeEach
     void setUp() {
         registry = new SimpleMeterRegistry();
+        subscriptions = new SubscriptionRegistry(registry);
         InMemoryWal wal = new InMemoryWal();
         store = new Qos2StateStore(wal);
-        handler = new Qos2Handler(store);
+        handler = newHandler(wal);
         session = new Session("client", 0, 10);
         channel = new EmbeddedChannel(handler);
         channel.attr(AuthenticationHandler.SESSION_KEY).set(session);
@@ -208,21 +219,21 @@ class Qos2HandlerTest {
     }
 
     @Test
-    void tracksInboundStateThroughHandler() {
-        handler.registerIncoming(channel, 5);
+    void tracksInboundStateThroughStore() {
+        store.registerIncoming("client", 5);
 
-        assertThat(handler.isIncomingDuplicate(channel, 5)).isTrue();
+        assertThat(store.isIncomingPending("client", 5)).isTrue();
     }
 
     @Test
     void clearIncomingDropsStateOfClosedConnection() {
-        handler.registerIncoming(channel, 5);
-        handler.registerIncoming(channel, 6);
+        store.registerIncoming("client", 5);
+        store.registerIncoming("client", 6);
 
-        handler.clearIncoming("client");
+        store.clearIncoming("client");
 
-        assertThat(handler.isIncomingDuplicate(channel, 5)).isFalse();
-        assertThat(handler.isIncomingDuplicate(channel, 6)).isFalse();
+        assertThat(store.isIncomingPending("client", 5)).isFalse();
+        assertThat(store.isIncomingPending("client", 6)).isFalse();
     }
 
     private Session saturatedSession(String clientId, int receiveMaximum) {
@@ -313,7 +324,7 @@ class Qos2HandlerTest {
 
     @Test
     void retransmissionWithoutSessionDoesNotFail() {
-        Qos2Handler standalone = new Qos2Handler(store);
+        Qos2Handler standalone = newHandler(new InMemoryWal());
         EmbeddedChannel anonymous = new EmbeddedChannel(standalone);
         store.trackOutbound(anonymous.id().asLongText(), 15,
                 new Qos2Record.OutboundMessage("test/a", "payload".getBytes(StandardCharsets.UTF_8), false));
@@ -336,17 +347,17 @@ class Qos2HandlerTest {
 
         handler.clear("client");
 
-        assertThat(handler.isIncomingDuplicate(channel, 5)).isFalse();
+        assertThat(store.isIncomingPending("client", 5)).isFalse();
         assertThat(store.isOutboundPending("client", 6)).isFalse();
     }
 
     @Test
     void fallsBackToChannelIdWithoutSession() {
-        Qos2Handler standalone = new Qos2Handler(store);
+        Qos2Handler standalone = newHandler(new InMemoryWal());
         EmbeddedChannel anonymous = new EmbeddedChannel(standalone);
         try {
-            standalone.registerIncoming(anonymous, 1);
-            assertThat(standalone.isIncomingDuplicate(anonymous, 1)).isTrue();
+            store.registerIncoming(anonymous.id().asLongText(), 1);
+            assertThat(store.isIncomingPending(anonymous.id().asLongText(), 1)).isTrue();
         } finally {
             anonymous.finishAndReleaseAll();
         }

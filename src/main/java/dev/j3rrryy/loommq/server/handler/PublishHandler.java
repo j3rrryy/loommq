@@ -2,18 +2,14 @@ package dev.j3rrryy.loommq.server.handler;
 
 import dev.j3rrryy.loommq.auth.AuthenticationHandler;
 import dev.j3rrryy.loommq.auth.User;
-import dev.j3rrryy.loommq.broker.retained.RetainedMessage;
-import dev.j3rrryy.loommq.broker.routing.Delivery;
-import dev.j3rrryy.loommq.broker.routing.SubscriptionRegistry;
 import dev.j3rrryy.loommq.broker.topic.TopicValidator;
-import dev.j3rrryy.loommq.broker.wal.WalMessage;
 import dev.j3rrryy.loommq.server.NetworkUtils;
-import dev.j3rrryy.loommq.wal.Wal;
+import dev.j3rrryy.loommq.server.pipeline.IngressEvent;
+import dev.j3rrryy.loommq.server.pipeline.IngressPipeline;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
-import io.micrometer.core.instrument.Timer;
 import io.netty.buffer.ByteBufUtil;
-import io.netty.buffer.Unpooled;
+import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.codec.mqtt.MqttFixedHeader;
@@ -30,31 +26,22 @@ import lombok.extern.slf4j.Slf4j;
 @Slf4j
 public final class PublishHandler extends SimpleChannelInboundHandler<MqttPublishMessage> {
 
-    private final SubscriptionRegistry registry;
-    private final Qos2StateStore qos2Store;
-    private final Wal wal;
-    private final MessageDelivery delivery;
-    private final Counter publishCounter;
-    private final Counter bytesReceivedCounter;
+    private final IngressPipeline pipeline;
     private final Counter droppedInvalidTopicCounter;
     private final Counter droppedUnauthorizedCounter;
-    private final Timer walAppendTimer;
+    private final Counter droppedPipelineFullCounter;
 
-    public PublishHandler(SubscriptionRegistry registry, Qos2StateStore qos2Store, Wal wal,
-                          MessageDelivery delivery, MeterRegistry meterRegistry) {
-        this.registry = registry;
-        this.qos2Store = qos2Store;
-        this.wal = wal;
-        this.delivery = delivery;
-        this.publishCounter = Counter.builder("loommq.messages.publish").register(meterRegistry);
-        this.bytesReceivedCounter = Counter.builder("loommq.bytes.received").register(meterRegistry);
+    public PublishHandler(IngressPipeline pipeline, MeterRegistry meterRegistry) {
+        this.pipeline = pipeline;
         this.droppedInvalidTopicCounter = Counter.builder("loommq.messages.dropped")
                 .tag("reason", "invalid_topic")
                 .register(meterRegistry);
         this.droppedUnauthorizedCounter = Counter.builder("loommq.messages.dropped")
                 .tag("reason", "unauthorized")
                 .register(meterRegistry);
-        this.walAppendTimer = Timer.builder("loommq.latency.wal_append").register(meterRegistry);
+        this.droppedPipelineFullCounter = Counter.builder("loommq.messages.dropped")
+                .tag("reason", "pipeline_full")
+                .register(meterRegistry);
     }
 
     private static long getExpiryTime(MqttPublishMessage msg) {
@@ -85,50 +72,16 @@ public final class PublishHandler extends SimpleChannelInboundHandler<MqttPublis
             return;
         }
 
-        if (qos == 2 && qos2Store.isIncomingPending(Qos2Handler.clientId(ctx.channel()), packetId)) {
-            sendPubRec(ctx, packetId, MqttReasonCodes.PubRec.SUCCESS.byteValue());
-            return;
-        }
-
         byte[] payloadBytes = ByteBufUtil.getBytes(msg.payload());
-        WalMessage walMessage = new WalMessage(topic, Unpooled.wrappedBuffer(payloadBytes));
-        try {
-            walAppendTimer.record(() -> wal.append(walMessage.toBytes()));
-        } finally {
-            walMessage.payload().release();
+        Channel channel = ctx.channel();
+        String clientId = Qos2Handler.clientId(channel);
+        long expiryTime = getExpiryTime(msg);
+        boolean accepted = pipeline.submit(IngressEvent.Kind.PUBLISH, channel, clientId, topic, payloadBytes,
+                qos, packetId, msg.fixedHeader().isRetain(), expiryTime, (byte) 0);
+        if (!accepted) {
+            droppedPipelineFullCounter.increment();
+            sendError(ctx, qos, packetId, MqttReasonCodes.PubAck.QUOTA_EXCEEDED.byteValue());
         }
-        publishCounter.increment();
-        bytesReceivedCounter.increment(payloadBytes.length);
-
-        if (qos == 2) {
-            qos2Store.registerIncoming(Qos2Handler.clientId(ctx.channel()), packetId);
-            sendPubRec(ctx, packetId, MqttReasonCodes.PubRec.SUCCESS.byteValue());
-        }
-
-        if (msg.fixedHeader().isRetain()) {
-            storeRetained(topic, msg);
-        }
-
-        for (Delivery target : registry.findTargets(topic, qos)) {
-            delivery.deliver(target.channel(), topic, target.qos(), false, msg.payload());
-        }
-
-        if (qos == 1) {
-            MqttMessage pubAck = MqttMessageBuilders.pubAck()
-                    .packetId(packetId)
-                    .reasonCode(MqttReasonCodes.PubAck.SUCCESS.byteValue())
-                    .build();
-            var _ = ctx.writeAndFlush(pubAck);
-        }
-    }
-
-    private void storeRetained(String topic, MqttPublishMessage msg) {
-        if (msg.payload().readableBytes() == 0) {
-            registry.clearRetained(topic);
-            return;
-        }
-        registry.storeRetained(topic, new RetainedMessage(msg.payload().retainedDuplicate(),
-                msg.fixedHeader().qosLevel().value(), getExpiryTime(msg)));
     }
 
     private void sendPubRec(ChannelHandlerContext ctx, int packetId, byte reasonCode) {
