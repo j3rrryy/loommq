@@ -23,6 +23,7 @@ public final class Session {
     private final Queue<MqttPublishMessage> pendingMessages = new ConcurrentLinkedQueue<>();
     private final AtomicReference<Channel> channel = new AtomicReference<>();
     private final AtomicInteger inFlightCount = new AtomicInteger();
+    private final AtomicInteger pendingCount = new AtomicInteger();
     private final Object deliveryLock = new Object();
     private volatile int receiveMaximum;
 
@@ -65,7 +66,7 @@ public final class Session {
     }
 
     public int pendingCount() {
-        return pendingMessages.size();
+        return pendingCount.get();
     }
 
     public Channel channel() {
@@ -90,11 +91,12 @@ public final class Session {
                 inFlightCount.incrementAndGet();
                 return Admission.SENT;
             }
-            if (pendingMessages.size() >= MAX_PENDING_MESSAGES) {
+            if (pendingCount.get() >= MAX_PENDING_MESSAGES) {
                 return Admission.DROPPED;
             }
-            boolean first = pendingMessages.isEmpty();
+            boolean first = pendingCount.get() == 0;
             pendingMessages.add(message);
+            pendingCount.incrementAndGet();
             return first ? Admission.QUEUED : Admission.QUEUED_AGAIN;
         }
     }
@@ -107,6 +109,7 @@ public final class Session {
             List<MqttPublishMessage> ready = new ArrayList<>();
             while (inFlightCount.get() < receiveMaximum && !pendingMessages.isEmpty()) {
                 ready.add(pendingMessages.poll());
+                pendingCount.decrementAndGet();
                 inFlightCount.incrementAndGet();
             }
             return ready;
@@ -126,6 +129,7 @@ public final class Session {
         while ((message = pendingMessages.poll()) != null) {
             message.release();
         }
+        pendingCount.set(0);
     }
 
     public enum Admission {

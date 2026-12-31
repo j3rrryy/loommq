@@ -205,7 +205,7 @@ class BrokerIntegrationTest {
         assertThat(payloadOf(retained)).isEqualTo("21");
         assertThat(retained.isRetain()).isTrue();
 
-        publish(publisher, "state/temperature", MqttQos.AT_MOST_ONCE, "", true);
+        publish(publisher, "state/temperature", MqttQos.AT_LEAST_ONCE, "", true);
         Mqtt5Client afterClear = connect("after-clear", "alice", true);
         BlockingQueue<Mqtt5Publish> clearedReceived = new LinkedBlockingQueue<>();
         subscribe(afterClear, "state/#", MqttQos.AT_MOST_ONCE, clearedReceived);
