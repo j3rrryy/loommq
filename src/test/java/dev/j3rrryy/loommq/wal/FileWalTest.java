@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.zip.CRC32C;
 
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
@@ -22,7 +23,15 @@ class FileWalTest {
     private Path tempDir;
 
     private static byte[] record(byte[] payload) {
-        return ByteBuffer.allocate(4 + payload.length).putInt(payload.length).put(payload).array();
+        byte[] lengthBytes = ByteBuffer.allocate(Integer.BYTES).putInt(payload.length).array();
+        CRC32C crc = new CRC32C();
+        crc.update(lengthBytes);
+        crc.update(payload);
+        return ByteBuffer.allocate(Integer.BYTES * 2 + payload.length)
+                .putInt(payload.length)
+                .putInt((int) crc.getValue())
+                .put(payload)
+                .array();
     }
 
     private static byte[] concat(byte[]... parts) {
@@ -103,6 +112,25 @@ class FileWalTest {
             assertThat(wal.nextOffset()).isZero();
         }
         assertThat(Files.size(path)).isZero();
+    }
+
+    @Test
+    void truncatesRecordWithInvalidChecksum() throws IOException {
+        Path path = tempDir.resolve("wal.log");
+        byte[] valid = record("valid".getBytes(StandardCharsets.UTF_8));
+        byte[] badPayload = new byte[10];
+        byte[] bad = ByteBuffer.allocate(8 + badPayload.length)
+                .putInt(badPayload.length)
+                .putInt(0x12345678)
+                .put(badPayload)
+                .array();
+        Files.write(path, concat(valid, bad));
+
+        try (FileWal wal = new FileWal(path, new SimpleMeterRegistry())) {
+            assertThat(wal.nextOffset()).isEqualTo(1);
+            assertThat(wal.read(0)).isEqualTo("valid".getBytes(StandardCharsets.UTF_8));
+        }
+        assertThat(Files.size(path)).isEqualTo(valid.length);
     }
 
     @Test

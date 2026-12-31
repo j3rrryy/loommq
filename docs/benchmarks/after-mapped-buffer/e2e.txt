@@ -1,0 +1,17 @@
+Е2E Load Test Result:
+host=localhost
+port=1883
+qos=0
+publishers=1
+subscribers=1
+payloadBytes=256
+warmupSeconds=10
+durationSeconds=30
+maxInflight=1024
+elapsedSeconds=30.008
+published=8977967
+delivered=6867530
+publishedOps=299189.6
+deliveredOps=228859.6
+avgLatencyMs=3598.281
+maxLatencyMs=7172.658

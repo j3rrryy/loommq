@@ -7,6 +7,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.function.Consumer;
+import java.util.zip.CRC32C;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
@@ -35,12 +36,23 @@ public final class BenchmarkSupport {
         return record;
     }
 
+    public static byte[] frame(byte[] payload) {
+        byte[] lengthBytes = ByteBuffer.allocate(Integer.BYTES).putInt(payload.length).array();
+        CRC32C crc = new CRC32C();
+        crc.update(lengthBytes);
+        crc.update(payload);
+        return ByteBuffer.allocate(Integer.BYTES * 2 + payload.length)
+                .putInt(payload.length)
+                .putInt((int) crc.getValue())
+                .put(payload)
+                .array();
+    }
+
     public static void populateWal(Path path, int recordCount, int payloadSize) throws IOException {
-        byte[] record = buildRecord(payloadSize);
-        int entrySize = Integer.BYTES + record.length;
+        byte[] record = frame(buildRecord(payloadSize));
+        int entrySize = Integer.BYTES * 2 + record.length;
         ByteBuffer buffer = ByteBuffer.allocate(entrySize * recordCount);
         for (int i = 0; i < recordCount; i++) {
-            buffer.putInt(record.length);
             buffer.put(record);
         }
         buffer.flip();
