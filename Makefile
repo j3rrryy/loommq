@@ -1,4 +1,4 @@
-.PHONY: setup up down logs run test build clean clean-local bench bench-append bench-read bench-replay bench-recovery bench-smoke
+.PHONY: setup up down logs run test build clean clean-local bench bench-append bench-read bench-replay bench-recovery bench-smoke e2e
 
 setup:
 	@test -f config.yaml || cp examples/config.example.yaml config.yaml
@@ -46,3 +46,10 @@ bench-recovery:
 
 bench-smoke:
 	@./gradlew jmh -PjmhInclude='.*WalAppendBenchmark.*' -PjmhSmoke=true
+
+e2e:
+	@if [ -n "$(E2E_ARGS)" ]; then \
+		./gradlew e2eLoad --args="$(E2E_ARGS)"; \
+	else \
+		./gradlew e2eLoad; \
+	fi

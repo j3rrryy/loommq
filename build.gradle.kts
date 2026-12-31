@@ -99,3 +99,11 @@ tasks.withType<JavaCompile> {
     options.encoding = "UTF-8"
     options.compilerArgs.addAll(listOf("-Xlint:all", "-Xlint:-processing"))
 }
+
+tasks.register<JavaExec>("e2eLoad") {
+    group = "verification"
+    description = "Run end-to-end load test against a running broker"
+    dependsOn("testClasses")
+    classpath = sourceSets["test"].runtimeClasspath
+    mainClass.set("dev.j3rrryy.loommq.e2e.BrokerE2ELoadTest")
+}
