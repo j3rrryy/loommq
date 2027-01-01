@@ -27,9 +27,11 @@ import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
+@RequiredArgsConstructor
 public final class MetricsServer {
 
     private static final String METRICS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8";
@@ -40,11 +42,6 @@ public final class MetricsServer {
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
     private Channel serverChannel;
-
-    public MetricsServer(PrometheusMeterRegistry meterRegistry, AtomicBoolean isReady) {
-        this.meterRegistry = meterRegistry;
-        this.isReady = isReady;
-    }
 
     private static void shutdownGroup(EventLoopGroup group) {
         if (group != null) {

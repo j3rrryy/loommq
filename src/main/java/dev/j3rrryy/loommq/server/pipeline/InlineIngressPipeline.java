@@ -1,14 +1,12 @@
 package dev.j3rrryy.loommq.server.pipeline;
 
 import io.netty.channel.Channel;
+import lombok.RequiredArgsConstructor;
 
+@RequiredArgsConstructor
 public final class InlineIngressPipeline implements IngressPipeline {
 
     private final IngressProcessor processor;
-
-    public InlineIngressPipeline(IngressProcessor processor) {
-        this.processor = processor;
-    }
 
     @Override
     @SuppressWarnings("checkstyle:ParameterNumber")

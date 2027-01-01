@@ -2,6 +2,9 @@ package dev.j3rrryy.loommq.broker.topic;
 
 import java.nio.charset.StandardCharsets;
 
+import lombok.experimental.UtilityClass;
+
+@UtilityClass
 public final class TopicFilterValidator {
 
     private static final int MAX_LENGTH_BYTES = 65535;

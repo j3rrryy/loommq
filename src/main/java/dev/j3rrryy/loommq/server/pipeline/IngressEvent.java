@@ -1,7 +1,11 @@
 package dev.j3rrryy.loommq.server.pipeline;
 
 import io.netty.channel.Channel;
+import lombok.Getter;
+import lombok.experimental.Accessors;
 
+@Getter
+@Accessors(fluent = true)
 public final class IngressEvent {
 
     private Kind kind;
@@ -28,46 +32,6 @@ public final class IngressEvent {
         this.retain = retain;
         this.expiryTime = expiryTime;
         this.reasonCode = reasonCode;
-    }
-
-    public Kind kind() {
-        return kind;
-    }
-
-    public Channel channel() {
-        return channel;
-    }
-
-    public String clientId() {
-        return clientId;
-    }
-
-    public String topic() {
-        return topic;
-    }
-
-    public byte[] payload() {
-        return payload;
-    }
-
-    public int qos() {
-        return qos;
-    }
-
-    public int packetId() {
-        return packetId;
-    }
-
-    public boolean retain() {
-        return retain;
-    }
-
-    public long expiryTime() {
-        return expiryTime;
-    }
-
-    public byte reasonCode() {
-        return reasonCode;
     }
 
     public void clear() {

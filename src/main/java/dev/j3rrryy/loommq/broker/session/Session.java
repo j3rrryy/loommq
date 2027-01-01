@@ -10,21 +10,28 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import io.netty.channel.Channel;
 import io.netty.handler.codec.mqtt.MqttPublishMessage;
+import lombok.Getter;
+import lombok.experimental.Accessors;
 
+@Accessors(fluent = true)
 public final class Session {
 
     public static final int MAX_PENDING_MESSAGES = 10_000;
 
     private static final int DEFAULT_RECEIVE_MAXIMUM = 65535;
 
+    @Getter
     private final String clientId;
+    @Getter
     private final int sessionExpiryInterval;
+    @Getter
     private final ConcurrentHashMap<String, Integer> subscriptions = new ConcurrentHashMap<>();
     private final Queue<MqttPublishMessage> pendingMessages = new ConcurrentLinkedQueue<>();
     private final AtomicReference<Channel> channel = new AtomicReference<>();
     private final AtomicInteger inFlightCount = new AtomicInteger();
     private final AtomicInteger pendingCount = new AtomicInteger();
     private final Object deliveryLock = new Object();
+    @Getter
     private volatile int receiveMaximum;
 
     public Session(String clientId, int sessionExpiryInterval, int receiveMaximum) {
@@ -37,28 +44,12 @@ public final class Session {
         return receiveMaximum == 0 ? DEFAULT_RECEIVE_MAXIMUM : receiveMaximum;
     }
 
-    public String clientId() {
-        return clientId;
-    }
-
-    public int sessionExpiryInterval() {
-        return sessionExpiryInterval;
-    }
-
-    public ConcurrentHashMap<String, Integer> subscriptions() {
-        return subscriptions;
-    }
-
     public void addSubscription(String filter, int qos) {
         subscriptions.put(filter, qos);
     }
 
     public void removeSubscription(String filter) {
         subscriptions.remove(filter);
-    }
-
-    public int receiveMaximum() {
-        return receiveMaximum;
     }
 
     public int inFlightCount() {

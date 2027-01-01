@@ -4,7 +4,9 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 
 import io.netty.channel.Channel;
+import lombok.experimental.UtilityClass;
 
+@UtilityClass
 public final class NetworkUtils {
 
     public static String remoteAddress(Channel channel) {

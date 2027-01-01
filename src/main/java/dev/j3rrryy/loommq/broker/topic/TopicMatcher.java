@@ -1,5 +1,8 @@
 package dev.j3rrryy.loommq.broker.topic;
 
+import lombok.experimental.UtilityClass;
+
+@UtilityClass
 public final class TopicMatcher {
 
     public static boolean matches(String pattern, String topic) {
