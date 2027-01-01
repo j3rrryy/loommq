@@ -6,6 +6,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import dev.j3rrryy.loommq.broker.retained.RetainedDelivery;
 import dev.j3rrryy.loommq.broker.retained.RetainedMessage;
@@ -17,12 +18,9 @@ import io.netty.channel.Channel;
 
 public final class SubscriptionRegistry {
 
-    private static final char KEY_SEPARATOR = '\u0000';
-
-    private final ConcurrentHashMap<String, Set<Subscription>> regularSubs = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, Set<Subscription>> sharedSubs = new ConcurrentHashMap<>();
+    private final TrieNode root = new TrieNode();
+    private final SharedNode sharedRoot = new SharedNode();
     private final ConcurrentHashMap<Channel, Set<Subscription>> byChannel = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, AtomicInteger> sharedCursors = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, RetainedMessage> retained = new ConcurrentHashMap<>();
 
     public SubscriptionRegistry(MeterRegistry registry) {
@@ -33,20 +31,32 @@ public final class SubscriptionRegistry {
         return Math.min(publishQos, subscriptionQos);
     }
 
-    private static String shareKey(String group, String filter) {
-        return group + KEY_SEPARATOR + filter;
+    private static TrieNode plusChild(TrieNode node) {
+        TrieNode next = node.plusChild.get();
+        if (next == null) {
+            TrieNode created = new TrieNode();
+            next = node.plusChild.compareAndSet(null, created) ? created : node.plusChild.get();
+        }
+        return next;
     }
 
-    private static String filterFromKey(String key) {
-        return key.substring(key.indexOf(KEY_SEPARATOR) + 1);
+    private static SharedNode plusSharedChild(SharedNode node) {
+        SharedNode next = node.plusChild.get();
+        if (next == null) {
+            SharedNode created = new SharedNode();
+            next = node.plusChild.compareAndSet(null, created) ? created : node.plusChild.get();
+        }
+        return next;
     }
 
     public void subscribe(Channel channel, String filter, int qos, String shareGroup) {
         removeSubscription(channel, filter);
         Subscription sub = new Subscription(channel, filter, qos, shareGroup);
-        ConcurrentHashMap<String, Set<Subscription>> index = shareGroup == null ? regularSubs : sharedSubs;
-        String key = shareGroup == null ? filter : shareKey(shareGroup, filter);
-        index.computeIfAbsent(key, _ -> ConcurrentHashMap.newKeySet()).add(sub);
+        if (shareGroup == null) {
+            addRegular(sub);
+        } else {
+            addShared(sub);
+        }
         byChannel.computeIfAbsent(channel, _ -> ConcurrentHashMap.newKeySet()).add(sub);
     }
 
@@ -60,36 +70,19 @@ public final class SubscriptionRegistry {
             return;
         }
         for (Subscription sub : subs) {
-            ConcurrentHashMap<String, Set<Subscription>> index = sub.shareGroup() == null
-                    ? regularSubs
-                    : sharedSubs;
-            String key = sub.shareGroup() == null ? sub.filter() : shareKey(sub.shareGroup(), sub.filter());
-            removeFromIndex(index, key, sub);
+            if (sub.shareGroup() == null) {
+                removeRegular(channel, sub.filter());
+            } else {
+                removeShared(channel, sub.shareGroup(), sub.filter());
+            }
         }
     }
 
     public List<Delivery> findTargets(String topic, int publishQos) {
         List<Delivery> result = new ArrayList<>();
-
-        for (Map.Entry<String, Set<Subscription>> entry : regularSubs.entrySet()) {
-            if (TopicMatcher.matches(entry.getKey(), topic)) {
-                for (Subscription sub : entry.getValue()) {
-                    result.add(new Delivery(sub.channel(), effectiveQos(publishQos, sub.qos())));
-                }
-            }
-        }
-
-        for (Map.Entry<String, Set<Subscription>> entry : sharedSubs.entrySet()) {
-            String filter = TopicFilterValidator.actualFilter(filterFromKey(entry.getKey()));
-            if (filter == null || !TopicMatcher.matches(filter, topic)) {
-                continue;
-            }
-            List<Subscription> members = List.copyOf(entry.getValue());
-            AtomicInteger cursor = sharedCursors.computeIfAbsent(entry.getKey(), _ -> new AtomicInteger());
-            Subscription chosen = members.get(Math.floorMod(cursor.getAndIncrement(), members.size()));
-            result.add(new Delivery(chosen.channel(), effectiveQos(publishQos, chosen.qos())));
-        }
-
+        String[] segments = topic.split("/", -1);
+        collectRegularNode(root, segments, 0, publishQos, result);
+        collectSharedNode(sharedRoot, segments, 0, publishQos, result);
         return result;
     }
 
@@ -137,26 +130,195 @@ public final class SubscriptionRegistry {
             subs.removeIf(s -> s.filter().equals(filter));
             return subs.isEmpty() ? null : subs;
         });
-        removeFromIndex(regularSubs, filter, channel);
         String shareGroup = TopicFilterValidator.shareGroup(filter);
-        if (shareGroup != null) {
-            removeFromIndex(sharedSubs, shareKey(shareGroup, filter), channel);
+        if (shareGroup == null) {
+            removeRegular(channel, filter);
+        } else {
+            removeShared(channel, shareGroup, filter);
         }
     }
 
-    private void removeFromIndex(ConcurrentHashMap<String, Set<Subscription>> index, String key,
-                                 Subscription sub) {
-        index.computeIfPresent(key, (_, set) -> {
-            set.remove(sub);
-            return set.isEmpty() ? null : set;
+    private void addRegular(Subscription sub) {
+        String[] parts = sub.filter().split("/", -1);
+        TrieNode node = root;
+        for (String part : parts) {
+            if (part.equals("#")) {
+                node.hashSubs.add(sub);
+                return;
+            }
+            if (part.equals("+")) {
+                node = plusChild(node);
+            } else {
+                node = node.children.computeIfAbsent(part, _ -> new TrieNode());
+            }
+        }
+        node.exactSubs.add(sub);
+    }
+
+    private void removeRegular(Channel channel, String filter) {
+        String[] parts = filter.split("/", -1);
+        TrieNode node = root;
+        for (String part : parts) {
+            if (part.equals("#")) {
+                node.hashSubs.removeIf(s -> s.channel().equals(channel));
+                return;
+            }
+            if (part.equals("+")) {
+                node = node.plusChild.get();
+            } else {
+                node = node.children.get(part);
+            }
+            if (node == null) {
+                return;
+            }
+        }
+        node.exactSubs.removeIf(s -> s.channel().equals(channel));
+    }
+
+    private void addShared(Subscription sub) {
+        String actual = TopicFilterValidator.actualFilter(sub.filter());
+        if (actual == null) {
+            return;
+        }
+        String[] parts = actual.split("/", -1);
+        SharedNode node = sharedRoot;
+        for (String part : parts) {
+            if (part.equals("#")) {
+                node.hashGroups.compute(sub.shareGroup(), (_, existing) -> {
+                    SharedGroup group = existing != null ? existing : new SharedGroup();
+                    group.members.add(sub);
+                    return group;
+                });
+                return;
+            }
+            if (part.equals("+")) {
+                node = plusSharedChild(node);
+            } else {
+                node = node.children.computeIfAbsent(part, _ -> new SharedNode());
+            }
+        }
+        node.exactGroups.compute(sub.shareGroup(), (_, existing) -> {
+            SharedGroup group = existing != null ? existing : new SharedGroup();
+            group.members.add(sub);
+            return group;
         });
     }
 
-    private void removeFromIndex(ConcurrentHashMap<String, Set<Subscription>> index, String key, Channel channel) {
-        index.computeIfPresent(key, (_, set) -> {
-            set.removeIf(s -> s.channel().equals(channel));
-            return set.isEmpty() ? null : set;
+    private void removeShared(Channel channel, String shareGroup, String filter) {
+        String actual = TopicFilterValidator.actualFilter(filter);
+        if (actual == null) {
+            return;
+        }
+        String[] parts = actual.split("/", -1);
+        SharedNode node = sharedRoot;
+        for (String part : parts) {
+            if (part.equals("#")) {
+                removeSharedGroup(node.hashGroups, shareGroup, channel);
+                return;
+            }
+            if (part.equals("+")) {
+                node = node.plusChild.get();
+            } else {
+                node = node.children.get(part);
+            }
+            if (node == null) {
+                return;
+            }
+        }
+        removeSharedGroup(node.exactGroups, shareGroup, channel);
+    }
+
+    private void removeSharedGroup(ConcurrentHashMap<String, SharedGroup> groups, String shareGroup, Channel channel) {
+        groups.computeIfPresent(shareGroup, (_, group) -> {
+            group.members.removeIf(s -> s.channel().equals(channel));
+            return group.members.isEmpty() ? null : group;
         });
+    }
+
+    private void collectRegularNode(TrieNode node, String[] segments, int index, int publishQos,
+                                    List<Delivery> result) {
+        if (!node.hashSubs.isEmpty()) {
+            for (Subscription sub : node.hashSubs) {
+                result.add(new Delivery(sub.channel(), effectiveQos(publishQos, sub.qos())));
+            }
+        }
+        if (index == segments.length) {
+            if (!node.exactSubs.isEmpty()) {
+                for (Subscription sub : node.exactSubs) {
+                    result.add(new Delivery(sub.channel(), effectiveQos(publishQos, sub.qos())));
+                }
+            }
+            return;
+        }
+        String segment = segments[index];
+        TrieNode exact = node.children.get(segment);
+        if (exact != null) {
+            collectRegularNode(exact, segments, index + 1, publishQos, result);
+        }
+        TrieNode plus = node.plusChild.get();
+        if (plus != null) {
+            collectRegularNode(plus, segments, index + 1, publishQos, result);
+        }
+    }
+
+    private void collectSharedNode(SharedNode node, String[] segments, int index, int publishQos,
+                                   List<Delivery> result) {
+        if (!node.hashGroups.isEmpty()) {
+            for (SharedGroup group : node.hashGroups.values()) {
+                pickShared(group, publishQos, result);
+            }
+        }
+        if (index == segments.length) {
+            if (!node.exactGroups.isEmpty()) {
+                for (SharedGroup group : node.exactGroups.values()) {
+                    pickShared(group, publishQos, result);
+                }
+            }
+            return;
+        }
+        String segment = segments[index];
+        SharedNode exact = node.children.get(segment);
+        if (exact != null) {
+            collectSharedNode(exact, segments, index + 1, publishQos, result);
+        }
+        SharedNode plus = node.plusChild.get();
+        if (plus != null) {
+            collectSharedNode(plus, segments, index + 1, publishQos, result);
+        }
+    }
+
+    private void pickShared(SharedGroup group, int publishQos, List<Delivery> result) {
+        List<Subscription> members = List.copyOf(group.members);
+        if (members.isEmpty()) {
+            return;
+        }
+        Subscription chosen = members.get(Math.floorMod(group.cursor.getAndIncrement(), members.size()));
+        result.add(new Delivery(chosen.channel(), effectiveQos(publishQos, chosen.qos())));
+    }
+
+    private static final class TrieNode {
+
+        final ConcurrentHashMap<String, TrieNode> children = new ConcurrentHashMap<>();
+        final Set<Subscription> exactSubs = ConcurrentHashMap.newKeySet();
+        final Set<Subscription> hashSubs = ConcurrentHashMap.newKeySet();
+        final AtomicReference<TrieNode> plusChild = new AtomicReference<>();
+
+    }
+
+    private static final class SharedNode {
+
+        final ConcurrentHashMap<String, SharedNode> children = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<String, SharedGroup> exactGroups = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<String, SharedGroup> hashGroups = new ConcurrentHashMap<>();
+        final AtomicReference<SharedNode> plusChild = new AtomicReference<>();
+
+    }
+
+    private static final class SharedGroup {
+
+        final Set<Subscription> members = ConcurrentHashMap.newKeySet();
+        final AtomicInteger cursor = new AtomicInteger();
+
     }
 
 }
